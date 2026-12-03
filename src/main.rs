@@ -24,6 +24,48 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub static START_HIDDEN: AtomicBool = AtomicBool::new(false);
 
 /// Warnings and errors from Ferrocap and its libraries go to %LOCALAPPDATA%\Ferrocap\app.log.
+
+pub mod prof {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use std::time::Instant;
+    static ACC: Mutex<(Option<Instant>, BTreeMap<&'static str, (f64, f64, u32)>)> = Mutex::new((None, BTreeMap::new()));
+    pub fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("FC_PROF").is_some())
+    }
+    pub fn add(name: &'static str, ms: f64) {
+        if !on() { return; }
+        let mut a = ACC.lock().unwrap();
+        let e = a.1.entry(name).or_insert((0.0, 0.0, 0));
+        e.0 += ms; e.1 = e.1.max(ms); e.2 += 1;
+    }
+    pub fn time<R>(name: &'static str, f: impl FnOnce() -> R) -> R {
+        if !on() { return f(); }
+        let t = Instant::now();
+        let r = f();
+        add(name, t.elapsed().as_secs_f64() * 1000.0);
+        r
+    }
+    pub fn flush() {
+        if !on() { return; }
+        {
+            let mut a = ACC.lock().unwrap();
+            let start = *a.0.get_or_insert_with(Instant::now);
+            if start.elapsed().as_secs_f64() < 3.0 { return; }
+            let mut line = String::new();
+            for (k, (tot, max, n)) in a.1.iter() {
+                line += &format!(" | {k}: n={n} avg={:.2} max={:.2}", tot / *n as f64, max);
+            }
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crate::settings::cache_dir().join("prof.log")) {
+                let _ = writeln!(f, "{}", line);
+            }
+            a.1.clear();
+            a.0 = Some(Instant::now());
+        }
+    }
+}
 struct FileLog;
 static FILE_LOG: FileLog = FileLog;
 impl log::Log for FileLog {
@@ -44,6 +86,12 @@ impl log::Log for FileLog {
 }
 
 thread_local! {
+    /// per extra window: (frames drawn, last frame number it was shown on)
+    static VIEWPORT_FRAMES: std::cell::RefCell<std::collections::HashMap<eframe::egui::ViewportId, (u32, u64)>> = Default::default();
+    /// last builder of each extra window, to keep it alive (hidden) for a moment after it closes
+    static VIEWPORT_BUILDERS: std::cell::RefCell<std::collections::HashMap<eframe::egui::ViewportId, eframe::egui::ViewportBuilder>> = Default::default();
+    /// extra windows being closed: kept hidden for a couple of frames before they're destroyed
+    static VIEWPORT_CLOSING: std::cell::RefCell<std::collections::HashMap<eframe::egui::ViewportId, u32>> = Default::default();
     /// set while `safe_viewport` runs: an expected, recovered panic, not a crash to log
     static IN_SAFE_VIEWPORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -59,13 +107,135 @@ pub fn safe_viewport(
     builder: eframe::egui::ViewportBuilder,
     f: impl FnMut(&mut eframe::egui::Ui, eframe::egui::ViewportClass),
 ) -> bool {
+    // A new window is cloaked (drawn but invisible) for its first frames and appears once it has real
+    // content: Windows otherwise shows it blank (white or black) for a moment.
+    let frame = ctx.cumulative_frame_nr();
+    let drawn = VIEWPORT_FRAMES.with(|m| {
+        let mut m = m.borrow_mut();
+        let e = m.entry(id).or_insert((0u32, 0u64));
+        if e.1 + 1 < frame {
+            e.0 = 0; // wasn't shown last frame: it's a new window
+        }
+        e.1 = frame;
+        e.0
+    });
+    VIEWPORT_CLOSING.with(|c| c.borrow_mut().remove(&id));
+    let title = builder.title.clone();
+    VIEWPORT_BUILDERS.with(|b| b.borrow_mut().insert(id, builder.clone()));
+    // frame 0: created hidden, and a helper thread cloaks it (the Windows call takes ~100 ms; it used to
+    // hold up the snip). Frames after that stay hidden until the cloak is in place; then shown (still
+    // cloaked) and drawn twice, then uncloaked.
+    let ready = drawn >= 1 && title.as_deref().is_none_or(crate::sys::cloak_ready);
+    let builder = builder.with_visible(ready);
+    if (4..8).contains(&drawn) {
+        ctx.send_viewport_cmd_to(id, eframe::egui::ViewportCommand::Focus);
+    }
+    if drawn < 4 {
+        ctx.request_repaint();
+    }
     IN_SAFE_VIEWPORT.with(|c| c.set(true));
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ctx.show_viewport_immediate(id, builder, f)));
+    if r.is_ok() {
+        // count a frame only once the window is created (frame 0) or showing; it waits at 1 for the cloak
+        if drawn == 0 || ready {
+            VIEWPORT_FRAMES.with(|m| {
+                if let Some(e) = m.borrow_mut().get_mut(&id) {
+                    e.0 += 1;
+                }
+            });
+        }
+        if let Some(t) = &title {
+            if drawn == 0 {
+                crate::snip::snip_event("frame0 drawn");
+                crate::sys::cloak_own_window_async(t.clone(), ctx.clone());
+            } else if drawn == 3 && ready {
+                // three frames drawn while showing (cloaked) are on it now: uncloak so textures are
+                // fully uploaded and swapped with zero white flash.
+                crate::sys::uncloak_own_window_async(t.clone());
+            }
+        }
+    }
     IN_SAFE_VIEWPORT.with(|c| c.set(false));
     if r.is_err() {
         ctx.request_repaint();
     }
     r.is_ok()
+}
+
+/// Call once per frame after all extra windows have been shown. A window that wasn't shown this frame has
+/// just been closed: instead of letting it be destroyed right away (Windows then flashed it white for a
+/// moment), keep it alive but hidden for two more frames.
+pub fn pump_closing_viewports(ctx: &eframe::egui::Context) {
+    let frame = ctx.cumulative_frame_nr();
+    let just_closed: Vec<eframe::egui::ViewportId> = VIEWPORT_FRAMES.with(|m| {
+        m.borrow().iter().filter(|(_, e)| e.1 + 1 == frame && e.0 >= 1).map(|(id, _)| *id).collect()
+    });
+    VIEWPORT_CLOSING.with(|c| {
+        let mut c = c.borrow_mut();
+        for id in just_closed {
+            // hide it right away: the frames that keep it alive are drawn empty (dark), and egui's own
+            // "hide" only lands after the first of them was already on screen (a black flash)
+            if let Some(t) = VIEWPORT_BUILDERS.with(|b| b.borrow().get(&id).and_then(|b| b.title.clone())) {
+                crate::sys::hide_own_window(&t);
+            }
+            c.entry(id).or_insert(0);
+        }
+    });
+    let closing: Vec<(eframe::egui::ViewportId, u32)> = VIEWPORT_CLOSING.with(|c| c.borrow().iter().map(|(a, b)| (*a, *b)).collect());
+    for (id, n) in closing {
+        if n >= 2 {
+            VIEWPORT_CLOSING.with(|c| c.borrow_mut().remove(&id));
+            VIEWPORT_FRAMES.with(|m| m.borrow_mut().remove(&id));
+            continue;
+        }
+        let Some(b) = VIEWPORT_BUILDERS.with(|b| b.borrow().get(&id).cloned()) else {
+            VIEWPORT_CLOSING.with(|c| c.borrow_mut().remove(&id));
+            continue;
+        };
+        IN_SAFE_VIEWPORT.with(|c| c.set(true));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ctx.show_viewport_immediate(id, b.with_visible(false), |ui, _| {
+                ui.painter().rect_filled(ui.max_rect(), 0.0, eframe::egui::Color32::TRANSPARENT);
+            })
+        }));
+        IN_SAFE_VIEWPORT.with(|c| c.set(false));
+        VIEWPORT_CLOSING.with(|c| {
+            if let Some(v) = c.borrow_mut().get_mut(&id) {
+                *v += 1;
+            }
+        });
+        // keep the frame number stale so it isn't seen as "just closed" again
+        VIEWPORT_FRAMES.with(|m| {
+            if let Some(e) = m.borrow_mut().get_mut(&id) {
+                e.0 = 0;
+            }
+        });
+        ctx.request_repaint();
+    }
+}
+
+/// An extra window was just closed by its owner (snip cancelled, menu closed...): hide it right away
+/// and make sure that if the same window is opened again it starts over as a new one (hidden, cloaked,
+/// drawn, then shown). Counting frames alone wasn't enough: while the main window is hidden its frame
+/// counter stops, so the next snip could look like the same one continuing and showed a stale, half-
+/// ready window (a flash, slow frames, no keyboard).
+pub fn viewport_closed(id: eframe::egui::ViewportId, title: &str) {
+    crate::sys::hide_own_window(title);
+    VIEWPORT_FRAMES.with(|m| {
+        if let Some(e) = m.borrow_mut().get_mut(&id) {
+            e.0 = 0;
+        }
+    });
+    VIEWPORT_CLOSING.with(|c| {
+        c.borrow_mut().entry(id).or_insert(0);
+    });
+}
+
+/// Some extra window is still open or being closed (shown last frame, or in `pump_closing_viewports`).
+/// The parked main window waits for this: hiding it first kept the closed snip on screen a moment longer.
+pub fn closing_viewports(ctx: &eframe::egui::Context) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    VIEWPORT_CLOSING.with(|c| !c.borrow().is_empty()) || VIEWPORT_FRAMES.with(|m| m.borrow().values().any(|e| e.0 >= 1 && e.1 + 1 >= frame))
 }
 
 fn main() {
@@ -90,6 +260,109 @@ fn main() {
         snip::render_test(&spec);
         return;
     }
+    if let Some(out) = std::env::args().find_map(|a| a.strip_prefix("--detect-test=").map(String::from)) {
+        // troubleshooting: which window counts as a game right now
+        let d = procs::scan(&[]);
+        let txt = match d.game {
+            Some(g) => format!("game: {} ({}, {}x{})
+", g.name, g.win.exe, g.win.w, g.win.h),
+            None => "game: none
+".into(),
+        };
+        let _ = std::fs::write(out, txt);
+        return;
+    }
+    if let Some(out) = std::env::args().find_map(|a| a.strip_prefix("--logo-test=").map(String::from)) {
+        // troubleshooting: the logo in every theme (tile row, bare mark row on the app's background)
+        let n = settings::ThemeId::ALL.len() as u32;
+        let mut sheet = image::RgbaImage::from_pixel(n * 140 + 20, 300, image::Rgba([18, 16, 15, 255]));
+        for (i, t) in settings::ThemeId::ALL.iter().enumerate() {
+            theme::set_theme(*t);
+            for (row, tile) in [(0u32, true), (1, false)] {
+                let (raw, w, h) = theme::logo_rgba(128, tile);
+                let img = image::RgbaImage::from_raw(w, h, raw).unwrap();
+                image::imageops::overlay(&mut sheet, &img, (20 + i as u32 * 140) as i64, (20 + row * 140) as i64);
+            }
+        }
+        let _ = sheet.save(out);
+        return;
+    }
+    if let Some(spec) = std::env::args().find_map(|a| a.strip_prefix("--shrink-test=").map(String::from)) {
+        // troubleshooting: shrink a clip for Discord (no upload); writes the result's path + size next to it
+        let (src, mb) = spec.split_once('|').unwrap_or((&spec, "10"));
+        let limit = mb.parse::<u64>().unwrap_or(10) * 1_000_000 * 97 / 100;
+        let r = share::shrink_for_test(std::path::Path::new(src), limit);
+        let _ = std::fs::write(format!("{src}.shrink.txt"), format!("{r:?}
+"));
+        return;
+    }
+    if let Some(spec) = std::env::args().find_map(|a| a.strip_prefix("--social-test=").map(String::from)) {
+        // troubleshooting: run the Social client against FC_API (sign up, post, feed, like, delete)
+        let r = social::self_test(std::path::Path::new(&spec));
+        let _ = std::fs::write(format!("{spec}.social.txt"), r);
+        return;
+    }
+    if let Some(spec) = std::env::args().find_map(|a| a.strip_prefix("--join-test=").map(String::from)) {
+        // troubleshooting: join recording parts A|B|...|OUT
+        let mut v: Vec<std::path::PathBuf> = spec.split('|').map(std::path::PathBuf::from).collect();
+        let out = v.pop().unwrap();
+        let r = engine::join_parts_test(&v, &out);
+        let _ = std::fs::write(format!("{}.txt", out.display()), format!("{r:?}"));
+        return;
+    }
+    if std::env::args().any(|a| a == "--sigv4-test") {
+        let ok = social::sigv4_selftest();
+        let _ = std::fs::write(std::env::temp_dir().join("ferrocap-sigv4.txt"), if ok { "ok" } else { "FAIL" });
+        return;
+    }
+    if let Some(dir) = std::env::args().find_map(|a| a.strip_prefix("--snip-overlay-test=").map(String::from)) {
+        snipwin::render_test(&dir);
+        return;
+    }
+    if let Some(spec) = std::env::args().find_map(|a| a.strip_prefix("--native-test=").map(String::from)) {
+        native::self_test(&spec);
+        return;
+    }
+    if let Some(spec) = std::env::args().find_map(|a| a.strip_prefix("--clip-test=").map(String::from)) {
+        // troubleshooting: run the replay buffer for N seconds (no window), save a clip to DIR
+        let mut it = spec.split(',');
+        let secs: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(8);
+        let dir = std::path::PathBuf::from(it.next().unwrap_or("."));
+        let mut s = settings::Settings::load();
+        s.paused = false;
+        s.game_only = false;
+        s.source = settings::Source::Display;
+        if s.encoder.is_none() {
+            s.encoder = Some("h264_nvenc".into());
+        }
+        let e = engine::Engine::new(s);
+        // FC_TEST_RESTARTS=N: restart the capture N times first (stress test)
+        let n: u32 = std::env::var("FC_TEST_RESTARTS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        for i in 0..n {
+            std::thread::sleep(std::time::Duration::from_millis(400 + (i as u64 * 137) % 900));
+            e.restart();
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let st = e.stats();
+        let (c0, f0) = (sys::process_cpu_time(None).unwrap_or(0), st.ffmpeg_pid.and_then(|p| sys::process_cpu_time(Some(p))).unwrap_or(0));
+        let t0 = std::time::Instant::now();
+        std::thread::sleep(std::time::Duration::from_secs(secs.saturating_sub(2)));
+        let st = e.stats();
+        let (c1, f1) = (sys::process_cpu_time(None).unwrap_or(0), st.ffmpeg_pid.and_then(|p| sys::process_cpu_time(Some(p))).unwrap_or(0));
+        let wall = t0.elapsed().as_secs_f64() * 1e7;
+        let mut rep = format!("state {:?} encoder {} {}x{} {} fps held {:.1}s bytes {}
+", st.state, st.info.encoder, st.info.width, st.info.height, st.info.fps, st.held_secs, st.bytes);
+        rep += &format!("cpu (one core = 100%): ferrocap {:.1}%, ffmpeg {:.1}%\n", (c1 - c0) as f64 / wall * 100.0, f1.saturating_sub(f0) as f64 / wall * 100.0);
+        match e.save_clip(&dir, None) {
+            engine::Saved::Ok { path, secs, bytes } => rep += &format!("saved {} {:.1}s {} bytes
+", path.display(), secs, bytes),
+            engine::Saved::Err(x) => rep += &format!("save failed: {x}
+"),
+        }
+        e.shutdown();
+        let _ = std::fs::write(dir.join("clip-test.txt"), rep);
+        return;
+    }
     if let Some(tid) = std::env::args().find_map(|a| a.strip_prefix("--keyhook=").and_then(|t| t.parse().ok())) {
         hotkeys::run_keyhook(tid);
         return;
@@ -100,13 +373,17 @@ fn main() {
     if !sys::claim_single_instance() {
         return; // the running instance has been asked to show itself
     }
+    sys::no_power_throttling();
     let settings = settings::Settings::load();
     let start_hidden = std::env::args().any(|a| a == "--tray") && settings.start_minimized;
     START_HIDDEN.store(start_hidden, Ordering::SeqCst);
     if settings.start_with_windows {
         sys::set_start_with_windows(true); // keep the path current if the exe moved
     }
+    let rec_dir = settings.clips_dir.join("Recordings");
+    std::thread::spawn(move || engine::recover_recordings(&rec_dir));
     let core = app::init(settings);
+    snipwin::spawn();
     hotkeys::spawn();
     if let Some(f) = std::env::args().find_map(|a| a.strip_prefix("--snip-edit=").map(std::path::PathBuf::from)) {
         snip::open_file(f);
@@ -121,6 +398,7 @@ fn main() {
         app::hud_set(app::HudPhase::Done { title: "Ferrocap updated".into(), detail: format!("You're on version {}", release::VERSION) });
     }
     discord::spawn();
+    social::spawn_presence();
     procs::spawn(|| {
         let c = app::core();
         c.engine.on_detection();
@@ -128,18 +406,32 @@ fn main() {
     });
     sys::on_second_instance(|| app::core().request_show());
 
+    {
+        let s0 = app::core().settings();
+        theme::set_custom(s0.custom_theme);
+        theme::set_theme(s0.theme);
+    }
     let (rgba, width, height) = tray::rounded_rgba(64);
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Ferrocap")
+            // opaque swapchain: Windows OpenGL transparent viewports flash white on Alt+Tab & restore
+            .with_transparent(false)
             .with_app_id("Ferrocap")
             .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([1180.0, 760.0])
             .with_decorations(false)
             .with_resizable(true)
-            .with_visible(!start_hidden)
+            // always created hidden and off-screen: darkened and pre-rendered before moving into place
+            // so Windows never flashes white on open or restore
+            .with_visible(false)
+            .with_position([-32000.0, -32000.0])
             .with_icon(Arc::new(eframe::egui::IconData { rgba, width, height })),
-        centered: true,
+        centered: false,
+        // Ferrocap paces its own frames (see FerrocapApp::logic). With vsync on, every extra window
+        // (snip overlay, menu) waited for the screen refresh one after another, and the main window parked
+        // off-screen during a snip made those waits stall: the snip overlay ran at ~5 fps.
+        glow_options: eframe::egui_glow::GlowConfiguration { vsync: false, ..Default::default() },
         ..Default::default()
     };
     let _ = eframe::run_native(
@@ -157,6 +449,10 @@ fn main() {
 // ================================================================================================
 // settings
 // ================================================================================================
+
+mod native;
+mod social;
+mod snipwin;
 
 mod settings {
     use serde::{Deserialize, Serialize};
@@ -266,21 +562,78 @@ mod settings {
 
     #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
     pub enum ThemeId {
+        #[serde(alias = "Paper")]
         Ferro,
         Sable,
         Cobalt,
         Verdant,
+        Crimson,
+        Amethyst,
+        Sakura,
+        Gold,
+        Lagoon,
+        Frost,
+        Synthwave,
+        Aurora,
+        Phosphor,
+        Matcha,
+        Custom,
     }
 
     impl ThemeId {
-        pub const ALL: [ThemeId; 4] = [ThemeId::Ferro, ThemeId::Sable, ThemeId::Cobalt, ThemeId::Verdant];
+        pub const ALL: [ThemeId; 15] = [
+            ThemeId::Ferro,
+            ThemeId::Sable,
+            ThemeId::Cobalt,
+            ThemeId::Verdant,
+            ThemeId::Crimson,
+            ThemeId::Amethyst,
+            ThemeId::Sakura,
+            ThemeId::Gold,
+            ThemeId::Lagoon,
+            ThemeId::Frost,
+            ThemeId::Synthwave,
+            ThemeId::Aurora,
+            ThemeId::Phosphor,
+            ThemeId::Matcha,
+            ThemeId::Custom,
+        ];
         pub fn name(self) -> &'static str {
             match self {
                 ThemeId::Ferro => "Ferro",
                 ThemeId::Sable => "Sable",
                 ThemeId::Cobalt => "Cobalt",
                 ThemeId::Verdant => "Verdant",
+                ThemeId::Crimson => "Crimson",
+                ThemeId::Amethyst => "Amethyst",
+                ThemeId::Sakura => "Sakura",
+                ThemeId::Gold => "Gold",
+                ThemeId::Lagoon => "Lagoon",
+                ThemeId::Frost => "Frost",
+                ThemeId::Synthwave => "Synthwave",
+                ThemeId::Aurora => "Aurora",
+                ThemeId::Phosphor => "Phosphor",
+                ThemeId::Matcha => "Matcha",
+                ThemeId::Custom => "Custom",
             }
+        }
+    }
+
+    /// User-crafted palette edited via the color wheel in Settings → Appearance.
+    #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+    #[serde(default)]
+    pub struct CustomTheme {
+        pub accent: [u8; 3],
+        pub surface: [u8; 3],
+        /// How strongly panels absorb the surface hue (0.0 = neutral dark, 1.0 = rich tinted).
+        pub tint: f32,
+        /// Background elevation (0.0 = OLED black, 1.0 = soft graphite).
+        pub lift: f32,
+    }
+
+    impl Default for CustomTheme {
+        fn default() -> Self {
+            Self { accent: [0x8b, 0x5c, 0xf6], surface: [0x8b, 0x5c, 0xf6], tint: 0.30, lift: 0.35 }
         }
     }
 
@@ -300,6 +653,8 @@ mod settings {
     pub struct Settings {
         pub clip_key: Hotkey,
         pub shot_key: Hotkey,
+        /// start / stop a recording
+        pub record_key: Hotkey,
         pub buffer_secs: u32,
         pub quality: Quality,
         pub fps: u32,
@@ -310,6 +665,23 @@ mod settings {
         pub source: Source,
         pub game_only: bool,
         pub extra_games: Vec<String>,
+        /// Discord webhook link clips are sent to ("Send to Discord")
+        pub discord_webhook: String,
+        /// Ferrocap Social sign-in (encrypted for this Windows user) and the username it belongs to
+        pub social_token: String,
+        pub social_user: String,
+        /// your own S3-compatible storage for clips past the free quota (R2, Backblaze B2…); the secret
+        /// is encrypted for this Windows user
+        pub own_endpoint: String,
+        pub own_region: String,
+        pub own_bucket: String,
+        pub own_access_key: String,
+        pub own_secret: String,
+        pub own_public_url: String,
+        /// the upload limit of that Discord server, in MB (10 normally, 50 / 100 with server boosts)
+        pub discord_max_mb: u32,
+        /// show "Playing <game>" on your Ferrocap Social profile and count your playtime
+        pub share_playing: bool,
         pub desktop_audio: bool,
         pub mic: bool,
         pub mic_device: Option<String>,
@@ -340,8 +712,22 @@ mod settings {
         pub blend_on_save: bool,
         pub encoder_pref: EncoderPref,
         pub theme: ThemeId,
+        #[serde(default)]
+        pub custom_theme: CustomTheme,
         /// Cached result of encoder auto-detection.
         pub encoder: Option<String>,
+        /// capture source was switched to Auto once (it became the default in 0.4.4). Missing in older
+        /// settings files = not yet (not the struct default).
+        #[serde(default)]
+        pub source_auto_v2: bool,
+        /// (0.4.5, replaced by v4)
+        #[serde(default)]
+        pub source_screen_v3: bool,
+        /// switched to Auto (game-window capture) once, 0.4.6. Measured losslessly on the same Roblox
+        /// scene: whole-screen capture got 45 frames/s with new content (a game drawing straight to the
+        /// display only reaches it when Windows composes the desktop), window capture got every frame.
+        #[serde(default)]
+        pub source_game_v4: bool,
     }
 
     pub const BUFFER_STEPS: [u32; 12] = [5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 300];
@@ -354,15 +740,27 @@ mod settings {
             Self {
                 clip_key: Hotkey::key(0x77), // F8
                 shot_key: Hotkey::key(0x78), // F9
+                record_key: Hotkey::key(0x79), // F10
                 buffer_secs: 30,
                 quality: Quality::Balanced,
                 fps: 60,
                 monitor: 0,
                 show_cursor: true,
                 stretch_169: false,
-                source: Source::Display,
+                source: Source::Game,
                 game_only: false,
                 extra_games: vec![],
+                discord_webhook: String::new(),
+                social_token: String::new(),
+                social_user: String::new(),
+                own_endpoint: String::new(),
+                own_region: String::new(),
+                own_bucket: String::new(),
+                own_access_key: String::new(),
+                own_secret: String::new(),
+                own_public_url: String::new(),
+                discord_max_mb: 10,
+                share_playing: true,
                 desktop_audio: true,
                 mic: false,
                 mic_device: None,
@@ -390,7 +788,11 @@ mod settings {
                 blend_on_save: false,
                 encoder_pref: EncoderPref::Auto,
                 theme: ThemeId::Ferro,
+                custom_theme: CustomTheme::default(),
                 encoder: None,
+                source_auto_v2: true,
+                source_screen_v3: true,
+                source_game_v4: true,
             }
         }
     }
@@ -440,6 +842,15 @@ mod settings {
                     }
                     if ![0, 30, 60].contains(&s.blend_fps) {
                         s.blend_fps = 0;
+                    }
+                    // Auto (capture the game's own window) is the default now: whole-screen capture misses
+                    // about a third of a full-screen game's frames. Switch existing installs over once.
+                    if !s.source_game_v4 {
+                        s.source_auto_v2 = true;
+                        s.source_screen_v3 = true;
+                        s.source_game_v4 = true;
+                        s.source = Source::Game;
+                        s.save();
                     }
                     s
                 })
@@ -523,6 +934,8 @@ mod sys {
 
     pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     pub const BELOW_NORMAL: u32 = 0x0000_4000;
+    pub const ABOVE_NORMAL: u32 = 0x0000_8000;
+
 
     pub fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
         s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
@@ -704,23 +1117,37 @@ mod sys {
         pub w: i32,
         pub h: i32,
         pub primary: bool,
+        /// refresh rate in Hz (0 if unknown)
+        pub hz: u32,
     }
 
-    /// Monitors, primary first (matches DXGI output order on single-GPU systems).
+    /// Monitors, primary first (matches DXGI output order on single-GPU systems). Cached for 4s.
     pub fn monitors() -> Vec<Monitor> {
+        static CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<Monitor>)>> = std::sync::Mutex::new(None);
+        if let Ok(g) = CACHE.lock() {
+            if let Some((at, v)) = g.as_ref() {
+                if at.elapsed() < std::time::Duration::from_secs(4) {
+                    return v.clone();
+                }
+            }
+        }
         unsafe extern "system" fn cb(hm: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
             unsafe {
                 let v = &mut *(data as *mut Vec<Monitor>);
-                let mut mi: MONITORINFO = std::mem::zeroed();
-                mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-                if GetMonitorInfoW(hm, &mut mi) != 0 {
-                    let r = mi.rcMonitor;
+                let mut mi: MONITORINFOEXW = std::mem::zeroed();
+                mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+                if GetMonitorInfoW(hm, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO) != 0 {
+                    let r = mi.monitorInfo.rcMonitor;
+                    let mut dm: DEVMODEW = std::mem::zeroed();
+                    dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+                    let hz = if EnumDisplaySettingsW(mi.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) != 0 { dm.dmDisplayFrequency } else { 0 };
                     v.push(Monitor {
                         x: r.left,
                         y: r.top,
                         w: r.right - r.left,
                         h: r.bottom - r.top,
-                        primary: mi.dwFlags & MONITORINFOF_PRIMARY != 0,
+                        primary: mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+                        hz: if hz > 1 { hz } else { 0 },
                     });
                 }
                 1
@@ -732,9 +1159,18 @@ mod sys {
         }
         v.sort_by_key(|m| (!m.primary, m.x, m.y));
         if v.is_empty() {
-            v.push(Monitor { x: 0, y: 0, w: 1920, h: 1080, primary: true });
+            v.push(Monitor { x: 0, y: 0, w: 1920, h: 1080, primary: true, hz: 60 });
+        }
+        if let Ok(mut g) = CACHE.lock() {
+            *g = Some((std::time::Instant::now(), v.clone()));
         }
         v
+    }
+
+    /// Primary display refresh rate, clamped to a smooth 60..=165 Hz range for UI pacing.
+    pub fn primary_hz() -> u32 {
+        let hz = monitors().first().map(|m| m.hz).unwrap_or(60);
+        if hz >= 55 { hz.clamp(60, 165) } else { 60 }
     }
 
     // ---------------------------------------------------------------- foreground window
@@ -1177,9 +1613,23 @@ mod sys {
         }
     }
 
-    /// Is Ferrocap's main window really shown (Win32 view, not egui's)? eframe paints hidden windows
-    /// outside the event loop, where it can't create extra windows, so snip windows wait for this.
+    static MAIN_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// Is Ferrocap's main window really shown (Win32 view, not egui's)? Cached HWND avoids enumerating
+    /// every top-level window on Windows 60–144 times per second.
     pub fn main_window_visible() -> bool {
+        let cached = MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed) as HWND;
+        if !cached.is_null() {
+            unsafe {
+                if IsWindow(cached) != 0 {
+                    return IsWindowVisible(cached) != 0;
+                }
+            }
+            MAIN_HWND.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        crate::prof::time("mwv", main_window_visible_)
+    }
+    fn main_window_visible_() -> bool {
         unsafe extern "system" fn cb(h: HWND, out: LPARAM) -> BOOL {
             unsafe {
                 let mut pid = 0;
@@ -1188,6 +1638,7 @@ mod sys {
                     let mut buf = [0u16; 32];
                     let n = GetWindowTextW(h, buf.as_mut_ptr(), 32);
                     if String::from_utf16_lossy(&buf[..n.max(0) as usize]) == "Ferrocap" {
+                        MAIN_HWND.store(h as usize, std::sync::atomic::Ordering::Relaxed);
                         *(out as *mut bool) = IsWindowVisible(h) != 0;
                         return 0;
                     }
@@ -1202,6 +1653,375 @@ mod sys {
         vis
     }
 
+    /// Turn off Windows' open/close animation for our window titled `title` (its close animation used a
+    /// blank white snapshot of the window).
+    pub fn no_window_animations(title: &str) {
+        struct C<'a> {
+            title: &'a str,
+        }
+        unsafe extern "system" fn cb(h: HWND, data: LPARAM) -> BOOL {
+            unsafe {
+                let c = &*(data as *const C);
+                let mut pid = 0;
+                GetWindowThreadProcessId(h, &mut pid);
+                if pid == own_pid() {
+                    let mut buf = [0u16; 64];
+                    let n = GetWindowTextW(h, buf.as_mut_ptr(), 64);
+                    if String::from_utf16_lossy(&buf[..n.max(0) as usize]) == c.title {
+                        let on: u32 = 1;
+                        DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED as u32, &on as *const _ as *const _, 4);
+                    }
+                }
+                1
+            }
+        }
+        let c = C { title };
+        unsafe {
+            EnumWindows(Some(cb), &c as *const C as LPARAM);
+        }
+    }
+
+    /// Opt out of Windows 11's "efficiency mode" for background apps. After Ferrocap sat in the tray for a
+    /// while, Windows stretched its timers so a 6 ms frame wait became ~100 ms: the snip then ran at 10 fps
+    /// for its whole life. Also ask for 1 ms timers so frame pacing is exact. (Ferrocap sleeps between
+    /// frames, so this doesn't cost power while idle.)
+    pub fn no_power_throttling() {
+        unsafe {
+            let state = PROCESS_POWER_THROTTLING_STATE {
+                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+                StateMask: 0,
+            };
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                &state as *const _ as *const _,
+                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            );
+            windows_sys::Win32::Media::timeBeginPeriod(1);
+            // Normal priority: the capture and encoding run inside Ferrocap now, and above-normal let them
+            // cut in front of the game's own threads. Only the window's thread (this one) and the snip
+            // overlay's get a little more, so a game pegging the CPU doesn't make them wait.
+            SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+        gpu_priority_self();
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn D3DKMTSetProcessSchedulingPriorityClass(process: HANDLE, priority: i32) -> i32;
+    }
+
+    /// Ferrocap's own drawing gets GPU time ahead of a game that keeps the graphics card at 100%: the snip
+    /// screen otherwise dropped to ~30 fps while a game ran. (Ferrocap draws little, so the game doesn't
+    /// notice.) Called again once the window's graphics are set up.
+    pub fn gpu_priority_self() {
+        unsafe {
+            // BELOW_NORMAL: the game's frames always go first on the GPU. Ferrocap's GPU work (scaling the
+            // captured frame, about 0.6% of the GPU) fits in the gaps between them. At HIGH it went ahead of
+            // the game's frames and cost fps (the same happened with ffmpeg); at NORMAL it still competed.
+            D3DKMTSetProcessSchedulingPriorityClass(GetCurrentProcess(), 1);
+        }
+    }
+
+    /// Bring our window titled `title` to the front and give it the keyboard, even while a game is in
+    /// front (Windows normally refuses: it then kept treating Ferrocap as a background app and the snip
+    /// ran slowly). Briefly joins the foreground window's input queue, which is how Windows allows it.
+    pub fn force_foreground(title: &str) {
+        with_own_window(title, &mut |h| unsafe {
+            let fg = GetForegroundWindow();
+            if fg == h {
+                return;
+            }
+            let fg_tid = GetWindowThreadProcessId(fg, std::ptr::null_mut());
+            let me = GetCurrentThreadId();
+            let attached = fg_tid != 0 && fg_tid != me && AttachThreadInput(me, fg_tid, 1) != 0;
+            BringWindowToTop(h);
+            SetForegroundWindow(h);
+            SetFocus(h);
+            if attached {
+                AttachThreadInput(me, fg_tid, 0);
+            }
+        });
+    }
+
+    /// Is this key held down right now (any window has focus)?
+    pub fn key_down(vk: u16) -> bool {
+        unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
+    }
+
+    /// Run `f` on each of our windows titled exactly `title`.
+    fn with_own_window(title: &str, f: &mut dyn FnMut(HWND)) {
+        struct C<'a> {
+            title: &'a str,
+            f: &'a mut dyn FnMut(HWND),
+        }
+        unsafe extern "system" fn cb(h: HWND, data: LPARAM) -> BOOL {
+            unsafe {
+                let c = &mut *(data as *mut C);
+                let mut pid = 0;
+                GetWindowThreadProcessId(h, &mut pid);
+                if pid == own_pid() {
+                    let mut buf = [0u16; 64];
+                    let n = GetWindowTextW(h, buf.as_mut_ptr(), 64);
+                    if String::from_utf16_lossy(&buf[..n.max(0) as usize]) == c.title {
+                        (c.f)(h);
+                    }
+                }
+                1
+            }
+        }
+        let mut c = C { title, f };
+        unsafe {
+            EnumWindows(Some(cb), &mut c as *mut C as LPARAM);
+        }
+    }
+
+    /// Remove (or put back) the taskbar button of our window titled `title`, without touching how it's
+    /// shown. Windows adds the button again by itself the next time the window is shown.
+    pub fn taskbar_button(title: &str, on: bool) {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
+        use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
+        with_own_window(title, &mut |h| unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            if let Ok(tb) = CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER) {
+                if tb.HrInit().is_ok() {
+                    let hw = windows::Win32::Foundation::HWND(h as _);
+                    let _ = if on { tb.AddTab(hw) } else { tb.DeleteTab(hw) };
+                }
+            }
+        });
+    }
+
+    fn cloak(h: HWND, on: bool) {
+        let v: u32 = on as u32;
+        unsafe {
+            DwmSetWindowAttribute(h, DWMWA_CLOAK as u32, &v as *const _ as *const _, 4);
+        }
+    }
+
+    /// Cloak / uncloak our window titled `title`. A cloaked window is drawn normally but kept invisible:
+    /// it can be shown, draw its first frames, and then appear with real content instead of a blank flash.
+    pub fn cloak_own_window(title: &str, on: bool) {
+        with_own_window(title, &mut |h| cloak(h, on));
+    }
+
+    /// Is our window titled `title` visible and not cloaked (really on screen)?
+    pub fn own_window_shown(title: &str) -> bool {
+        let mut shown = false;
+        with_own_window(title, &mut |h| unsafe {
+            let mut v: u32 = 0;
+            DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, &mut v as *mut _ as *mut _, 4);
+            shown |= IsWindowVisible(h) != 0 && v == 0;
+        });
+        shown
+    }
+
+    /// Is our window titled `title` cloaked?
+    fn own_window_cloaked(title: &str) -> bool {
+        let mut cloaked = false;
+        with_own_window(title, &mut |h| unsafe {
+            let mut v: u32 = 0;
+            DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, &mut v as *mut _ as *mut _, 4);
+            cloaked |= v != 0;
+        });
+        cloaked
+    }
+
+    /// Per window title: (generation, cloak in place). A new window bumps the generation, so a late
+    /// helper thread from an earlier window with the same title leaves the new one alone.
+    static CLOAK_STATE: std::sync::Mutex<Vec<(String, u64, bool)>> = std::sync::Mutex::new(Vec::new());
+
+    fn cloak_gen(title: &str) -> u64 {
+        CLOAK_STATE.lock().unwrap().iter().find(|e| e.0 == title).map(|e| e.1).unwrap_or(0)
+    }
+
+    /// Has the helper thread cloaked the newest window titled `title` yet?
+    pub fn cloak_ready(title: &str) -> bool {
+        CLOAK_STATE.lock().unwrap().iter().find(|e| e.0 == title).is_none_or(|e| e.2)
+    }
+
+    /// Cloak a just-created window of ours from a helper thread (the Windows call blocks ~100 ms), and
+    /// turn off its open/close animation (~200 ms). `cloak_ready` turns true once the cloak is in place.
+    pub fn cloak_own_window_async(title: String, ctx: eframe::egui::Context) {
+        let generation = {
+            let mut st = CLOAK_STATE.lock().unwrap();
+            match st.iter_mut().find(|e| e.0 == title) {
+                Some(e) => {
+                    e.1 += 1;
+                    e.2 = false;
+                    e.1
+                }
+                None => {
+                    st.push((title.clone(), 1, false));
+                    1
+                }
+            }
+        };
+        std::thread::spawn(move || {
+            cloak_own_window(&title, true);
+            with_own_window(&title, &mut |h| unsafe { darken_hwnd(h) });
+            if let Some(e) = CLOAK_STATE.lock().unwrap().iter_mut().find(|e| e.0 == title && e.1 == generation) {
+                e.2 = true;
+            }
+            crate::snip::snip_event("cloaked");
+            ctx.request_repaint();
+            no_window_animations(&title);
+        });
+    }
+
+    /// Uncloak our window titled `title` from a helper thread (the DWM call blocks for a frame or more),
+    /// checking again shortly after so it can never stay invisible.
+    pub fn uncloak_own_window_async(title: String) {
+        let generation = cloak_gen(&title);
+        std::thread::spawn(move || {
+            cloak_own_window(&title, false);
+            crate::snip::snip_event("uncloaked");
+
+            for _ in 0..3 {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                if cloak_gen(&title) != generation {
+                    return; // a newer window has this title now
+                }
+                if own_window_cloaked(&title) {
+                    cloak_own_window(&title, false);
+                }
+            }
+        });
+    }
+
+    /// Hide our window titled `title` right now (Win32), without waiting for the next frame.
+    pub fn hide_own_window(title: &str) {
+        struct C<'a> {
+            title: &'a str,
+        }
+        unsafe extern "system" fn cb(h: HWND, data: LPARAM) -> BOOL {
+            unsafe {
+                let c = &*(data as *const C);
+                let mut pid = 0;
+                GetWindowThreadProcessId(h, &mut pid);
+                if pid == own_pid() {
+                    let mut buf = [0u16; 64];
+                    let n = GetWindowTextW(h, buf.as_mut_ptr(), 64);
+                    if String::from_utf16_lossy(&buf[..n.max(0) as usize]) == c.title && IsWindowVisible(h) != 0 {
+                        ShowWindow(h, SW_HIDE);
+                    }
+                }
+                1
+            }
+        }
+        let c = C { title };
+        unsafe {
+            EnumWindows(Some(cb), &c as *const C as LPARAM);
+        }
+    }
+
+    fn dark_brush() -> HBRUSH {
+        static DARK_BRUSH: OnceLock<isize> = OnceLock::new();
+        *DARK_BRUSH.get_or_init(|| unsafe { CreateSolidBrush(0x000d_0c0c) as isize }) as HBRUSH
+    }
+
+    static ORIG_PROCS: OnceLock<std::sync::Mutex<std::collections::HashMap<isize, isize>>> = OnceLock::new();
+
+    unsafe extern "system" fn dark_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        unsafe {
+            if msg == WM_ERASEBKGND {
+                let hdc = w as HDC;
+                if !hdc.is_null() {
+                    let mut rc: RECT = std::mem::zeroed();
+                    if GetClientRect(h, &mut rc) != 0 {
+                        let bg = crate::theme::pal().bg;
+                        let colorref = (bg.r() as u32) | ((bg.g() as u32) << 8) | ((bg.b() as u32) << 16);
+                        let br = CreateSolidBrush(colorref);
+                        FillRect(hdc, &rc, if !br.is_null() { br } else { dark_brush() });
+                        if !br.is_null() {
+                            DeleteObject(br as _);
+                        }
+                    }
+                }
+                return 1;
+            }
+            if msg == WM_ACTIVATE || msg == WM_ACTIVATEAPP || msg == WM_SETFOCUS || msg == WM_SHOWWINDOW {
+                if crate::app::core_ready() {
+                    crate::app::core().repaint();
+                }
+            }
+            let prev = ORIG_PROCS
+                .get()
+                .and_then(|m| m.lock().ok())
+                .and_then(|m| m.get(&(h as isize)).copied())
+                .unwrap_or(0);
+            if msg == WM_NCDESTROY {
+                if let Some(m) = ORIG_PROCS.get() {
+                    if let Ok(mut g) = m.lock() {
+                        g.remove(&(h as isize));
+                    }
+                }
+            }
+            if prev != 0 {
+                let f: WNDPROC = std::mem::transmute(prev);
+                CallWindowProcW(f, h, msg, w, l)
+            } else {
+                DefWindowProcW(h, msg, w, l)
+            }
+        }
+    }
+
+    /// Replace the Win32 WNDCLASS background brush, subclass WM_ERASEBKGND, pre-fill the GDI
+    /// redirection surface dark, and disable DWM open/close transitions so Windows never flashes white
+    /// on open, Alt+Tab, minimize/restore, or snip.
+    unsafe fn darken_hwnd(h: HWND) {
+        unsafe {
+            let bg = crate::theme::pal().bg;
+            let colorref = (bg.r() as u32) | ((bg.g() as u32) << 8) | ((bg.b() as u32) << 16);
+            SetClassLongPtrW(h, GCLP_HBRBACKGROUND, dark_brush() as isize);
+            // Subclass WM_ERASEBKGND once per HWND (record original WndProc BEFORE installing hook so
+            // dark_wndproc can never observe a missing entry or deadlock on ORIG_PROCS).
+            let map = ORIG_PROCS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+            let key = h as isize;
+            let need_hook = {
+                if let Ok(mut g) = map.lock() {
+                    if !g.contains_key(&key) {
+                        let cur = GetWindowLongPtrW(h, GWLP_WNDPROC);
+                        if cur != 0 && cur != (dark_wndproc as *const () as isize) {
+                            g.insert(key, cur);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if need_hook {
+                SetWindowLongPtrW(h, GWLP_WNDPROC, dark_wndproc as *const () as isize);
+            }
+            // Paint the underlying GDI redirection surface dark immediately so even if DWM briefly falls
+            // back to GDI during Alt+Tab from a fullscreen game, it shows dark background instead of white.
+            let dc = GetDC(h);
+            if !dc.is_null() {
+                let mut rc: RECT = std::mem::zeroed();
+                if GetClientRect(h, &mut rc) != 0 && rc.right > rc.left && rc.bottom > rc.top {
+                    let br = CreateSolidBrush(colorref);
+                    FillRect(dc, &rc, if !br.is_null() { br } else { dark_brush() });
+                    if !br.is_null() {
+                        DeleteObject(br as _);
+                    }
+                }
+                ReleaseDC(h, dc);
+            }
+            let dark: u32 = 1;
+            DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &dark as *const _ as *const _, 4);
+            let no_anim: u32 = 1;
+            DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED as u32, &no_anim as *const _ as *const _, 4);
+            DwmSetWindowAttribute(h, DWMWA_CAPTION_COLOR as u32, &colorref as *const _ as *const _, 4);
+        }
+    }
+
     pub fn style_own_window() {
         unsafe extern "system" fn cb(h: HWND, _: LPARAM) -> BOOL {
             unsafe {
@@ -1211,10 +2031,10 @@ mod sys {
                     let mut buf = [0u16; 32];
                     let n = GetWindowTextW(h, buf.as_mut_ptr(), 32);
                     if String::from_utf16_lossy(&buf[..n.max(0) as usize]) == "Ferrocap" {
+                        MAIN_HWND.store(h as usize, std::sync::atomic::Ordering::Relaxed);
+                        darken_hwnd(h);
                         let round: u32 = 2; // DWMWCP_ROUND
                         DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &round as *const _ as *const _, 4);
-                        let dark: u32 = 1;
-                        DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &dark as *const _ as *const _, 4);
                         let border: u32 = 0x0014_1a20; // COLORREF 0x00BBGGRR -> #201a14
                         DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR as u32, &border as *const _ as *const _, 4);
                     }
@@ -1398,7 +2218,143 @@ mod procs {
         ("left4dead2.exe", "Left 4 Dead 2"),
         ("hl2.exe", "Source game"),
         ("tf_win64.exe", "Team Fortress 2"),
+        ("fallguys_client_game.exe", "Fall Guys"),
+        ("among us.exe", "Among Us"),
+        ("rdr2.exe", "Red Dead Redemption 2"),
+        ("witcher3.exe", "The Witcher 3"),
+        ("bg3.exe", "Baldur's Gate 3"),
+        ("bg3_dx11.exe", "Baldur's Gate 3"),
+        ("starfield.exe", "Starfield"),
+        ("hogwartslegacy.exe", "Hogwarts Legacy"),
+        ("sotgame.exe", "Sea of Thieves"),
+        ("phasmophobia.exe", "Phasmophobia"),
+        ("lethal company.exe", "Lethal Company"),
+        ("stardew valley.exe", "Stardew Valley"),
+        ("hollow_knight.exe", "Hollow Knight"),
+        ("factorio.exe", "Factorio"),
+        ("valheim.exe", "Valheim"),
+        ("sonsoftheforest.exe", "Sons of the Forest"),
+        ("pathofexile_x64.exe", "Path of Exile"),
+        ("pathofexile_x64steam.exe", "Path of Exile"),
+        ("pathofexile.exe", "Path of Exile"),
+        ("wow.exe", "World of Warcraft"),
+        ("ffxiv_dx11.exe", "Final Fantasy XIV"),
+        ("lostark.exe", "Lost Ark"),
+        ("rocketleague.exe", "Rocket League"),
+        ("smite2.exe", "SMITE 2"),
+        ("paladins.exe", "Paladins"),
+        ("halo infinite.exe", "Halo Infinite"),
+        ("haloinfinite.exe", "Halo Infinite"),
+        ("forzahorizon5.exe", "Forza Horizon 5"),
+        ("stumble guys.exe", "Stumble Guys"),
+        ("javaw.exe", "Minecraft"),
+        ("minecraft.exe", "Minecraft"),
+        ("bedrock_server.exe", "Minecraft"),
+        ("vrchat.exe", "VRChat"),
+        ("beatsaber.exe", "Beat Saber"),
+        ("skyrimse.exe", "Skyrim"),
+        ("fallout4.exe", "Fallout 4"),
+        ("sekiro.exe", "Sekiro"),
+        ("darksoulsiii.exe", "Dark Souls III"),
+        ("nightreign.exe", "Elden Ring Nightreign"),
+        ("monsterhunterwilds.exe", "Monster Hunter Wilds"),
+        ("monsterhunterworld.exe", "Monster Hunter: World"),
+        ("dyinglightgame.exe", "Dying Light"),
+        ("dyinglightgame_x64_rwdi.exe", "Dying Light 2"),
+        ("arma3_x64.exe", "Arma 3"),
+        ("dayz_x64.exe", "DayZ"),
+        ("squadgame.exe", "Squad"),
+        ("hunt.exe", "Hunt: Showdown"),
+        ("huntgame.exe", "Hunt: Showdown"),
+        ("deltaforce-win64-shipping.exe", "Delta Force"),
+        ("wuthering waves.exe", "Wuthering Waves"),
+        ("client-win64-shipping.exe", "Wuthering Waves"),
+        ("bloonstd6.exe", "Bloons TD 6"),
+        ("cuphead.exe", "Cuphead"),
+        ("celeste.exe", "Celeste"),
+        ("undertale.exe", "Undertale"),
+        ("teardown.exe", "Teardown"),
+        ("bloodstrike.exe", "Blood Strike"),
+        ("naraka.exe", "Naraka: Bladepoint"),
+        ("narakabladepoint.exe", "Naraka: Bladepoint"),
+        ("spiderman.exe", "Marvel's Spider-Man"),
+        ("spiderman2.exe", "Marvel's Spider-Man 2"),
+        ("gow.exe", "God of War"),
+        ("gowr.exe", "God of War Ragnarok"),
+        ("acshadows.exe", "Assassin's Creed Shadows"),
+        ("acmirage.exe", "Assassin's Creed Mirage"),
+        ("ffxvi.exe", "Final Fantasy XVI"),
+        ("nba2k25.exe", "NBA 2K25"),
+        ("nba2k26.exe", "NBA 2K26"),
+        ("fc25.exe", "EA SPORTS FC 25"),
+        ("fc26.exe", "EA SPORTS FC 26"),
+        ("ow2.exe", "Overwatch 2"),
+        ("titanfall2.exe", "Titanfall 2"),
+        ("pubg.exe", "PUBG"),
+        ("roblox.exe", "Roblox"),
     ];
+
+    /// Launchers, helpers and tools that live in game folders but aren't games.
+    const NOT_GAMES_BY_PATH: &[&str] = &[
+        "steam.exe", "steamwebhelper.exe", "steamservice.exe", "gameoverlayui.exe", "steamerrorreporter.exe", "steamerrorreporter64.exe",
+        "epicgameslauncher.exe", "epicwebhelper.exe", "epiconlineservices.exe", "epiconlineserviceshost.exe",
+        "riotclientservices.exe", "riotclientux.exe", "riotclientuxrender.exe", "riotclientcrashhandler.exe", "leagueclient.exe",
+        "leagueclientux.exe", "leagueclientuxrender.exe", "battle.net.exe", "agent.exe", "eadesktop.exe", "eabackgroundservice.exe",
+        "ealauncher.exe", "origin.exe", "ubisoftconnect.exe", "upc.exe", "uplaywebcore.exe", "galaxyclient.exe", "galaxyclient helper.exe",
+        "wallpaper32.exe", "wallpaper64.exe", "wallpaperservice32.exe", "vrmonitor.exe", "vrserver.exe", "vrdashboard.exe", "vrcompositor.exe",
+        "crashreportclient.exe", "unitycrashhandler64.exe", "unitycrashhandler32.exe", "easyanticheat.exe", "easyanticheat_eos.exe",
+        "start_protected_game.exe", "beservice.exe", "vgtray.exe", "rockstarlauncher.exe", "launcher.exe", "launcherpatcher.exe",
+        "xboxpcapp.exe", "gamingservices.exe", "soundpad.exe", "redist", "dxsetup.exe", "vc_redist.x64.exe", "vc_redist.x86.exe",
+        "unins000.exe", "setup.exe", "installer.exe", "blender.exe", "aseprite.exe", "obs64.exe",
+    ];
+
+    /// Game library folders: anything running from these with a real window is a game.
+    const GAME_DIRS: &[&str] = &[
+        "\\steamapps\\common\\",
+        "\\epic games\\",
+        "\\riot games\\",
+        "\\xboxgames\\",
+        "\\gog galaxy\\games\\",
+        "\\gog games\\",
+        "\\ubisoft game launcher\\games\\",
+        "\\ea games\\",
+        "\\rockstar games\\",
+        "\\battle.net\\games\\",
+        "\\itch\\apps\\",
+        "\\games\\",
+    ];
+
+    /// Is the program at `path` a game, judging by where it's installed and what it's built with
+    /// (Unity, Unreal)? Remembered per path: it means a few file checks once per program.
+    fn game_by_path(path: &str) -> bool {
+        static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(v) = cache.lock().unwrap().get(path) {
+            return *v;
+        }
+        let lower = path.to_lowercase();
+        let file = lower.rsplit('\\').next().unwrap_or("").to_string();
+        let v = if NOT_GAMES_BY_PATH.iter().any(|n| file == *n) || NOT_GAMES.contains(&file.as_str()) || file.contains("launcher") || file.contains("crash") || file.contains("setup") {
+            false
+        } else if lower.contains("\\windows\\") || lower.contains("\\microsoft\\") || lower.contains("\\windowsapps\\microsoft.") {
+            false
+        } else if GAME_DIRS.iter().any(|d| lower.contains(d)) {
+            true
+        } else if file.ends_with("-win64-shipping.exe") || file.ends_with("-wingdk-shipping.exe") || file.ends_with("-win64-test.exe") {
+            true // Unreal Engine
+        } else {
+            // Unity: UnityPlayer.dll / GameAssembly.dll next to the exe, or a "<name>_Data" folder
+            let p = std::path::Path::new(path);
+            match (p.parent(), p.file_stem()) {
+                (Some(dir), Some(stem)) => {
+                    dir.join("UnityPlayer.dll").exists() || dir.join("GameAssembly.dll").exists() || dir.join(format!("{}_Data", stem.to_string_lossy())).is_dir()
+                }
+                _ => false,
+            }
+        };
+        cache.lock().unwrap().insert(path.to_string(), v);
+        v
+    }
 
     /// Never treated as games even when fullscreen.
     const NOT_GAMES: &[&str] = &[
@@ -1511,8 +2467,7 @@ mod procs {
         ctx.out
     }
 
-    fn root_pid(pid: u32, procs: &[Proc]) -> u32 {
-        let by_pid: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
+    fn root_pid(pid: u32, by_pid: &HashMap<u32, &Proc>) -> u32 {
         let mut cur = pid;
         for _ in 0..16 {
             let Some(p) = by_pid.get(&cur) else { break };
@@ -1526,27 +2481,37 @@ mod procs {
 
     pub fn scan(extra_games: &[String]) -> Detected {
         let procs = processes();
+        let by_pid: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
         let exe_of: HashMap<u32, String> = procs.iter().map(|p| (p.pid, p.exe.clone())).collect();
         let wins = windows(&exe_of);
 
         let mut roots: HashMap<String, Vec<u32>> = HashMap::new();
         for p in &procs {
-            let r = root_pid(p.pid, &procs);
+            let r = root_pid(p.pid, &by_pid);
             let e = roots.entry(p.exe.clone()).or_default();
             if !e.contains(&r) {
                 e.push(r);
             }
         }
 
-        // 1) known game exes / user-added exes with a real window
+        // 1) a game window, topmost first: a known game, one you added, or (by its install folder or
+        //    engine) anything from a game library / built with Unity or Unreal
         let mut game = None;
         for w in &wins {
+            if w.exe.is_empty() || NOT_GAMES.contains(&w.exe.as_str()) {
+                continue;
+            }
             let known = KNOWN_GAMES.iter().find(|(e, _)| *e == w.exe).map(|(_, n)| n.to_string());
             let extra = extra_games.iter().any(|e| e.eq_ignore_ascii_case(&w.exe));
             let is_mc_java = w.exe == "javaw.exe" && !w.title.to_lowercase().contains("minecraft");
-            if (known.is_some() || extra) && !is_mc_java {
-                let name = known.unwrap_or_else(|| pretty_exe(&w.exe));
-                game = Some(Game { name, root_pid: root_pid(w.pid, &procs), exe_path: exe_path(w.pid), win: w.clone() });
+            if is_mc_java {
+                continue;
+            }
+            let path = exe_path(w.pid);
+            let by_path = known.is_none() && !extra && path.as_deref().is_some_and(game_by_path);
+            if known.is_some() || extra || by_path {
+                let name = known.unwrap_or_else(|| if by_path { pretty_title(&w.title, &w.exe) } else { pretty_exe(&w.exe) });
+                game = Some(Game { name, root_pid: root_pid(w.pid, &by_pid), exe_path: path, win: w.clone() });
                 break;
             }
         }
@@ -1558,7 +2523,7 @@ mod procs {
                     let mons = crate::sys::monitors();
                     let full = mons.iter().any(|m| w.w >= m.w && w.h >= m.h);
                     if full && !NOT_GAMES.contains(&w.exe.as_str()) && !w.exe.is_empty() {
-                        game = Some(Game { name: pretty_title(&w.title, &w.exe), root_pid: root_pid(w.pid, &procs), exe_path: exe_path(w.pid), win: w.clone() });
+                        game = Some(Game { name: pretty_title(&w.title, &w.exe), root_pid: root_pid(w.pid, &by_pid), exe_path: exe_path(w.pid), win: w.clone() });
                     }
                 }
             }
@@ -1851,7 +2816,7 @@ mod audio {
 
     /// Owns the WASAPI client. (Re)binds every 2 s (app started/quit, default device changed)
     /// and pushes captured f32 stereo into `q`.
-    fn capture_loop(src: Source, q: Arc<Mutex<VecDeque<u8>>>, stop: Arc<AtomicBool>, live: Arc<AtomicBool>) {
+    pub fn capture_loop(src: Source, q: Arc<Mutex<VecDeque<u8>>>, stop: Arc<AtomicBool>, live: Arc<AtomicBool>) {
         let _ = wasapi::initialize_mta();
         let mut dev: Option<Open> = None;
         let mut last_check = Instant::now() - Duration::from_secs(10);
@@ -2107,7 +3072,7 @@ mod engine {
             self.pts_base + raw
         }
 
-        fn push_packet(&mut self, p: &[u8], max_secs: u32) {
+        fn push_packet(&mut self, p: &[u8], max_secs: u32, mut rec: Option<&mut Rec>) {
             let pid = (((p[1] & 0x1f) as u16) << 8) | p[2] as u16;
             let pusi = p[1] & 0x40 != 0;
             let afc = (p[3] >> 4) & 3;
@@ -2177,6 +3142,20 @@ mod engine {
                 if h[0] == 0 && h[1] == 0 && h[2] == 1 && h[7] & 0x80 != 0 {
                     let raw = read_ts(&h[9..]);
                     let pts = self.unwrap_pts(raw);
+                    // a recording starts (and each of its parts starts) on a keyframe, with the stream tables
+                    if let Some(r) = rec.as_deref_mut() {
+                        if r.waiting_key {
+                            if let (Some(pat), Some(pmt)) = (self.pat, self.pmt) {
+                                r.waiting_key = false;
+                                r.first_pts = Some(pts);
+                                r.write(&pat);
+                                r.write(&pmt);
+                            }
+                        }
+                        if !r.waiting_key {
+                            r.last_pts = pts;
+                        }
+                    }
                     self.chunks.push_back(Chunk { pts, data: Vec::with_capacity(256 * 1024) });
                     self.last_pts = pts;
                     self.last_chunk_at = Some(Instant::now());
@@ -2192,6 +3171,11 @@ mod engine {
             if let Some(c) = self.chunks.back_mut() {
                 c.data.extend_from_slice(&pk);
                 self.bytes += TS;
+            }
+            if let Some(r) = rec {
+                if !r.waiting_key {
+                    r.write(&pk);
+                }
             }
         }
 
@@ -2227,6 +3211,111 @@ mod engine {
     }
 
 
+    /// A recording in progress: the replay buffer's own stream, also written to a file (no second encoder,
+    /// so it costs the game nothing extra). Written by a helper thread so a slow disk never holds up capture.
+    pub struct Rec {
+        tx: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+        writer: Option<std::thread::JoinHandle<bool>>,
+        buf: Vec<u8>,
+        waiting_key: bool,
+        first_pts: Option<u64>,
+        last_pts: u64,
+        /// the part being written now
+        part: PathBuf,
+        /// finished parts (a new part starts when the size / source / audio tracks change)
+        done: Vec<(PathBuf, f32)>,
+        pub dir: PathBuf,
+        stem: String,
+        pub tracks: Vec<String>,
+        pub game: Option<String>,
+        /// frame size of the recording (the capture keeps it while recording)
+        pub size: Option<(u32, u32)>,
+    }
+
+    impl Rec {
+        fn open_part(path: &Path) -> Option<(std::sync::mpsc::Sender<Vec<u8>>, std::thread::JoinHandle<bool>)> {
+            let f = std::fs::File::create(path).ok()?;
+            let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+            let h = std::thread::Builder::new()
+                .name("rec-writer".into())
+                .spawn(move || {
+                    let mut f = std::io::BufWriter::with_capacity(4 << 20, f);
+                    let mut ok = true;
+                    for b in rx {
+                        ok &= f.write_all(&b).is_ok();
+                    }
+                    ok &= f.flush().is_ok();
+                    ok
+                })
+                .ok()?;
+            Some((tx, h))
+        }
+
+        fn write(&mut self, b: &[u8]) {
+            self.buf.extend_from_slice(b);
+            if self.buf.len() >= 512 * 1024 {
+                self.flush();
+            }
+        }
+
+        fn flush(&mut self) {
+            if !self.buf.is_empty() {
+                if let Some(tx) = &self.tx {
+                    let _ = tx.send(std::mem::take(&mut self.buf));
+                }
+            }
+        }
+
+        fn part_secs(&self) -> f32 {
+            match self.first_pts {
+                Some(f) => self.last_pts.saturating_sub(f) as f32 / PTS_HZ as f32,
+                None => 0.0,
+            }
+        }
+
+        /// Seconds recorded so far.
+        pub fn secs(&self) -> f32 {
+            self.done.iter().map(|d| d.1).sum::<f32>() + self.part_secs()
+        }
+
+        /// Close the current part file.
+        fn close_part(&mut self) {
+            self.flush();
+            self.tx = None;
+            if let Some(h) = self.writer.take() {
+                let _ = h.join();
+            }
+            let secs = self.part_secs();
+            if self.first_pts.is_some() {
+                self.done.push((self.part.clone(), secs));
+            } else {
+                let _ = std::fs::remove_file(&self.part);
+            }
+        }
+
+        /// Start the next part (after a change of size / source / tracks).
+        fn next_part(&mut self, tracks: Vec<String>) {
+            self.close_part();
+            self.part = self.dir.join(format!(".{}.part{}.ts", self.stem, self.done.len() + 1));
+            if let Some((tx, h)) = Self::open_part(&self.part) {
+                self.tx = Some(tx);
+                self.writer = Some(h);
+            }
+            self.waiting_key = true;
+            self.first_pts = None;
+            self.tracks = tracks;
+        }
+    }
+
+    /// A finished recording, ready to be turned into .mp4 files (see `finish_recording`).
+    pub struct RecDone {
+        pub parts: Vec<(PathBuf, f32)>,
+        pub dir: PathBuf,
+        pub stem: String,
+        pub tracks: Vec<String>,
+        pub game: Option<String>,
+    }
+
     /// A finished capture session kept for stitching (see `Engine::prev`).
     struct PrevSession {
         ring: Ring,
@@ -2261,6 +3350,14 @@ mod engine {
         /// video layout of the last session (w, h, audio inputs, encoder, fps, source)
         layout: Mutex<Option<(u32, u32, usize, String, u32, String)>>,
         pub saving: AtomicBool,
+        /// extra encoder speed steps this setup needed (ffmpeg reported duplicated frames: the encoder
+        /// couldn't keep up), reset when size / fps / encoder / quality change
+        speed_boost: AtomicU32,
+        speed_key: Mutex<Option<(u32, u32, u32, String, u8)>>,
+        /// a recording in progress (see `start_recording`)
+        rec: Mutex<Option<Rec>>,
+        /// stop flag of the running native capture (see `native`)
+        native_stop: Mutex<Option<Arc<AtomicBool>>>,
     }
 
     pub enum Saved {
@@ -2287,6 +3384,10 @@ mod engine {
                 gfx_stalls: AtomicU32::new(0),
                 layout: Mutex::new(None),
                 saving: AtomicBool::new(false),
+                speed_boost: AtomicU32::new(0),
+                speed_key: Mutex::new(None),
+                rec: Mutex::new(None),
+                native_stop: Mutex::new(None),
             });
             let e2 = e.clone();
             std::thread::Builder::new().name("supervisor".into()).spawn(move || e2.supervise()).unwrap();
@@ -2374,6 +3475,9 @@ mod engine {
         fn kill_child(&self) {
             if let Some(c) = self.child.lock().unwrap().as_mut() {
                 let _ = c.kill();
+            }
+            if let Some(st) = self.native_stop.lock().unwrap().as_ref() {
+                st.store(true, Ordering::SeqCst);
             }
         }
 
@@ -2498,7 +3602,10 @@ mod engine {
                     format!(
                         "gfxcapture=hwnd={}:max_framerate={}:capture_cursor={}:resize_mode=scale_aspect:width=-2:height=-2",
                         g.win.hwnd,
-                        s.fps,
+                        // twice the clip's rate, like the screen capture: asked for exactly the clip's rate,
+                        // window capture missed frames (Roblox: ~47 of its 60 fps reached the clip; at twice
+                        // the rate, all 60)
+                        capture_rate(mon.hz, s.fps),
                         s.show_cursor as u8
                     ),
                 ),
@@ -2506,20 +3613,75 @@ mod engine {
                     (mon.w.max(2) as u32) & !1,
                     (mon.h.max(2) as u32) & !1,
                     if mons.len() > 1 { format!("Screen {}", s.monitor + 1) } else { "Whole screen".to_string() },
+                    // Sample at the monitor's refresh rate (never below the clip's frame rate) and let ffmpeg keep
+                    // the newest frame for each output slot. Asked for exactly the clip's rate, the screen
+                    // capture missed its slots and ffmpeg filled them with copies: a "240 fps" clip was ~46%
+                    // repeated frames, which looks choppy. (Measured: 120 fps on a 280 Hz screen went from 26%
+                    // copies to 3%.)
                     format!(
-                        "ddagrab=output_idx={}:framerate={}:draw_mouse={}:dup_frames=1",
+                        "ddagrab=output_idx={}:framerate={}:draw_mouse={}:dup_frames={}",
                         s.monitor,
-                        s.fps,
-                        s.show_cursor as u8
+                        capture_rate(mon.hz, s.fps),
+                        s.show_cursor as u8,
+                        // FC_NODUP=1 (troubleshooting): only real new screen frames, no fill-in copies
+                        std::env::var_os("FC_NODUP").is_none() as u8
                     ),
                 ),
             };
             let kbps = s.video_kbps(w, h);
             let fps = s.fps;
 
+            // ---- Ferrocap's own capture + GPU encoder (see `native`); ffmpeg's capture is the fallback
+            let mut native_sess: Option<crate::native::Session> = None;
+            if native_wanted(s) {
+                // fresh troubleshooting log for this session (the native capture appends to it)
+                let _ = std::fs::create_dir_all(crate::settings::cache_dir());
+                let _ = std::fs::write(crate::settings::cache_dir().join("capture.log"), format!("native capture, {w}x{h} up to {fps} fps, {kbps} kbps\n"));
+                let mut audio_srcs = Vec::new();
+                if s.desktop_audio {
+                    audio_srcs.push((audio::Source::System, "System".to_string()));
+                }
+                for a in s.app_tracks.iter().filter(|a| a.enabled) {
+                    audio_srcs.push((audio::Source::App(a.exe.clone()), a.label.clone()));
+                }
+                if s.mic {
+                    audio_srcs.push((audio::Source::Mic(s.mic_device.clone()), "Mic".to_string()));
+                }
+                let p = crate::native::Params {
+                    hwnd: game.map(|g| g.win.hwnd as isize),
+                    monitor: (mon.x, mon.y, mon.w, mon.h),
+                    w,
+                    h,
+                    fps,
+                    kbps,
+                    quality: s.quality,
+                    cursor: s.show_cursor,
+                    audio: audio_srcs,
+                    // while recording, keep the recording's frame size: a different one would split the
+                    // recording into another file
+                    fixed: self.rec.lock().unwrap().as_ref().and_then(|r| r.size),
+                };
+                match crate::native::start(p) {
+                    Ok(sess) => native_sess = Some(sess),
+                    Err(e) => {
+                        // this PC / driver can't: ffmpeg's capture for the rest of this launch
+                        log::warn!("native capture unavailable, using ffmpeg: {e}");
+                        NATIVE_FAILED.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+
+            // the native capture sizes the clip to what the game really draws
+            let (w, h) = native_sess.as_ref().map(|n| (n.w, n.h)).unwrap_or((w, h));
+
             // ---- audio inputs
             let pid = std::process::id();
             let mut inputs: Vec<AudioInput> = Vec::new();
+            let mut a: Vec<String> = Vec::new();
+            let mut tracks: Vec<String> = Vec::new();
+            if let Some(sess) = &native_sess {
+                tracks = sess.tracks.clone();
+            } else {
             let mut add = |src: audio::Source, name: String| {
                 let pipe = format!(r"\\.\pipe\ferrocap-{pid}-{gen_}-{}", inputs.len());
                 match audio::start(src, name, pipe) {
@@ -2537,9 +3699,10 @@ mod engine {
                 add(audio::Source::Mic(s.mic_device.clone()), "Mic".into());
             }
 
-            let mut a: Vec<String> = Vec::new();
             let mut arg = |x: &str| a.push(x.to_string());
-            for x in ["-hide_banner", "-nostats", "-loglevel", "warning", "-nostdin", "-f", "lavfi", "-i"] {
+            // FC_FFSTATS=1: progress lines (speed, frames) into capture.log, for troubleshooting
+            let stats = std::env::var_os("FC_FFSTATS").is_some();
+            for x in ["-hide_banner", if stats { "-stats" } else { "-nostats" }, "-stats_period", "2", "-loglevel", "warning", "-nostdin", "-f", "lavfi", "-i"] {
                 arg(x);
             }
             arg(&video_src);
@@ -2552,15 +3715,18 @@ mod engine {
 
             let vfilter = video_filter(encoder);
             let mut fc: Vec<String> = Vec::new();
-            let vlabel = if let Some(f) = vfilter {
-                fc.push(format!("[0:v]{f}[v]"));
+            // screen capture runs at the monitor's rate: pick frames down to the clip's rate first, so the
+            // copies to system memory (+mem / CPU paths) only happen for frames that are kept
+            let pick = if capture_rate(mon.hz, fps) > fps && std::env::var_os("FC_NODUP").is_none() { Some(format!("fps={fps}")) } else { None };
+            let chain: Vec<String> = pick.into_iter().chain(vfilter.map(String::from)).collect();
+            let vlabel = if !chain.is_empty() {
+                fc.push(format!("[0:v]{}[v]", chain.join(",")));
                 "[v]".to_string()
             } else {
                 "0:v".to_string()
             };
             // Track 1 is always "what you heard": System+Mic mixed when both exist.
             let mut amaps: Vec<String> = Vec::new();
-            let mut tracks: Vec<String> = Vec::new();
             let sys_idx = inputs.iter().position(|i| i.name == "System");
             let mic_idx = inputs.iter().position(|i| i.name == "Mic");
             if let (Some(si), Some(mi)) = (sys_idx, mic_idx) {
@@ -2586,7 +3752,17 @@ mod engine {
             let max = (kbps * 3 / 2).to_string() + "k";
             let buf = (kbps * 2).to_string() + "k";
             let g = fps.to_string();
-            for x in encoder_args(encoder, &k, &max, &buf, &g, true, s.quality, fps) {
+            // encoder effort: from the pixel rate, plus any step-ups this setup needed earlier (see below)
+            {
+                let key = (w, h, fps, encoder.to_string(), s.quality as u8);
+                let mut last = self.speed_key.lock().unwrap();
+                if last.as_ref() != Some(&key) {
+                    self.speed_boost.store(0, Ordering::SeqCst);
+                    *last = Some(key);
+                }
+            }
+            let speed = (speed_tier(w, h, fps) as u32 + self.speed_boost.load(Ordering::SeqCst)).min(3) as u8;
+            for x in encoder_args(encoder, &k, &max, &buf, &g, true, s.quality, fps, speed) {
                 arg(&x);
             }
             for x in ["-fps_mode", "cfr", "-r", &g] {
@@ -2600,13 +3776,24 @@ mod engine {
             for x in ["-max_interleave_delta", "500000", "-f", "mpegts", "-flush_packets", "1", "-muxdelay", "0", "-muxpreload", "0", "pipe:1"] {
                 arg(x);
             }
+            } // (ffmpeg capture)
+            let encoder_id = native_sess.as_ref().map(|n| n.encoder.clone()).unwrap_or_else(|| encoder.to_string());
+            let n_inputs = native_sess.as_ref().map(|n| n.levels.len()).unwrap_or(inputs.len());
 
             {
-                let layout = (w, h, inputs.len(), encoder.to_string(), fps, video_src.clone());
+                let layout = (w, h, n_inputs, encoder_id.clone(), fps, video_src.clone());
                 let mut last = self.layout.lock().unwrap();
-                let keep = last.as_ref() == Some(&layout);
+                // while recording, only a real format change (size, tracks, encoder, fps) starts a new file:
+                // switching between the game window and the screen at the same size continues the same one
+                let recording = self.rec.lock().unwrap().is_some();
+                let same_format = last.as_ref().is_some_and(|l| (l.0, l.1, l.2, &l.3, l.4) == (w, h, n_inputs, &encoder_id, fps));
+                let keep = last.as_ref() == Some(&layout) || (recording && same_format);
                 if !keep {
                     self.archive_session(s.buffer_secs);
+                    // different size / source / audio tracks: a recording continues in a new file
+                    if let Some(r) = self.rec.lock().unwrap().as_mut() {
+                        r.next_part(tracks.clone());
+                    }
                 }
                 self.ring.lock().unwrap().begin_session(keep);
                 if std::env::var("FERROCAP_DUMP").is_ok() {
@@ -2617,43 +3804,55 @@ mod engine {
                 }
                 *last = Some(layout);
             }
-            let mut cmd = sys::quiet(ffmpeg);
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(sys::CREATE_NO_WINDOW | sys::BELOW_NORMAL);
-            }
-            cmd.args(&a).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(e) => return Some(format!("could not start ffmpeg: {e}")),
+            let mut stderr = None;
+            let mut stdout: Box<dyn Read + Send> = if let Some(sess) = native_sess.as_mut() {
+                *self.native_stop.lock().unwrap() = Some(sess.stop.clone());
+                Box::new(sess.reader.take().unwrap())
+            } else {
+                let mut cmd = sys::quiet(ffmpeg);
+                {
+                    use std::os::windows::process::CommandExt;
+                    // above normal: its work is light (the GPU encodes), but below-normal let a busy game
+                    // starve it and the capture fell behind
+                    cmd.creation_flags(sys::CREATE_NO_WINDOW | sys::ABOVE_NORMAL);
+                }
+                cmd.args(&a).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => return Some(format!("could not start ffmpeg: {e}")),
+                };
+                sys::adopt_child(&child);
+                let out = child.stdout.take().unwrap();
+                stderr = child.stderr.take();
+                self.child_pid.store(child.id(), Ordering::SeqCst);
+                *self.child.lock().unwrap() = Some(child);
+                Box::new(out)
             };
-            sys::adopt_child(&child);
-            let mut stdout = child.stdout.take().unwrap();
-            let mut stderr = child.stderr.take().unwrap();
-            self.child_pid.store(child.id(), Ordering::SeqCst);
-            *self.child.lock().unwrap() = Some(child);
-            // a restart requested while ffmpeg was starting would otherwise be lost
+            // a restart requested while the capture was starting would otherwise be lost
             if self.generation.load(Ordering::SeqCst) != gen_ || self.shutting_down.load(Ordering::SeqCst) {
                 self.kill_child();
             }
             *self.meta.lock().unwrap() = Some((w, h, tracks.clone(), fps));
             *self.info.lock().unwrap() = Info {
-                encoder: encoder.to_string(),
+                encoder: encoder_id.clone(),
                 width: w,
                 height: h,
                 fps,
                 kbps,
                 tracks,
                 source: source_label,
-                levels: inputs
-                    .iter()
-                    .map(|i| Level { name: i.name.clone(), level: i.level.clone(), live: i.live.clone() })
-                    .collect(),
+                levels: match &native_sess {
+                    Some(n) => n.levels.iter().map(|l| Level { name: l.name.clone(), level: l.level.clone(), live: l.live.clone() }).collect(),
+                    None => inputs.iter().map(|i| Level { name: i.name.clone(), level: i.level.clone(), live: i.live.clone() }).collect(),
+                },
             };
 
             let err_lines = Arc::new(Mutex::new(Vec::<String>::new()));
             let el = err_lines.clone();
-            let err_thread = std::thread::spawn(move || {
+            // 1 = "More than 1000 frames duplicated", 2 = "More than 10000": the encoder is falling behind
+            let dups = Arc::new(AtomicU32::new(0));
+            let dups2 = dups.clone();
+            let err_thread = stderr.map(|mut stderr| std::thread::spawn(move || {
                 let mut s = String::new();
                 // keep a log of the last capture session for troubleshooting
                 let log = crate::settings::cache_dir().join("capture.log");
@@ -2667,6 +3866,10 @@ mod engine {
                             if let Some(f) = f.as_mut() {
                                 let _ = f.write_all(&buf[..n]);
                             }
+                            let chunk = String::from_utf8_lossy(&buf[..n]);
+                            if chunk.contains("frames duplicated") {
+                                dups2.store(if chunk.contains("More than 10000") { 2 } else { 1 }.max(dups2.load(Ordering::SeqCst)), Ordering::SeqCst);
+                            }
                             if s.len() < 64 * 1024 {
                                 s.push_str(&String::from_utf8_lossy(&buf[..n]));
                             }
@@ -2674,12 +3877,14 @@ mod engine {
                     }
                 }
                 *el.lock().unwrap() = s.lines().map(|l| l.to_string()).collect();
-            });
+            }));
 
             let mut buf = vec![0u8; 64 * 1024];
             let mut carry: Vec<u8> = Vec::with_capacity(TS * 2);
             let mut first = true;
             let spawned = Instant::now();
+            let native_frames = native_sess.as_ref().map(|n| n.frames.clone());
+            let mut wd_frames = 0u64;
             let mut wd_pts = u64::MAX;
             let mut wd_at = Instant::now();
             let mut wd_keyframes = 0u32;
@@ -2691,6 +3896,7 @@ mod engine {
                 if first {
                     first = false;
                     self.set_state(State::Recording);
+
                     if std::env::var("FERROCAP_DUMP").is_ok() {
                         use std::io::Write as _;
                         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("fc_session.log")) {
@@ -2699,8 +3905,22 @@ mod engine {
                         }
                     }
                 }
+                // Whole-screen capture delivers frames at a steady rate, so ffmpeg padding with copies means
+                // the encoder can't keep up on this PC: step the encoder up a speed level and restart.
+                // (Window capture only gets a frame when the game draws one, so copies are normal there.)
+                // Only at high pixel rates (1080p240, 1440p120 and up), and one step at most: below that the
+                // encoder is never the bottleneck (copies there mean a busy GPU, which a lighter encoder
+                // mode doesn't fix).
+                let d = dups.load(Ordering::SeqCst);
+                if game.is_none() && speed_tier(w, h, fps) >= 1 && (d >= 2 || (d == 1 && spawned.elapsed() < Duration::from_secs(120))) && self.speed_boost.load(Ordering::SeqCst) < 1 {
+                    let b = self.speed_boost.fetch_add(1, Ordering::SeqCst) + 1;
+                    log::warn!("encoder falling behind at {w}x{h} {fps} fps ({encoder}): faster encoder mode, step {b}");
+                    self.restart();
+                    break;
+                }
                 let max_secs = self.settings.lock().unwrap().buffer_secs;
                 let mut ring = self.ring.lock().unwrap();
+                let mut rec = self.rec.lock().unwrap();
                 let mut data: &[u8] = &buf[..n];
                 if !carry.is_empty() {
                     let need = TS - carry.len();
@@ -2709,7 +3929,7 @@ mod engine {
                     data = &data[take..];
                     if carry.len() == TS {
                         if carry[0] == 0x47 {
-                            ring.push_packet(&carry, max_secs);
+                            ring.push_packet(&carry, max_secs, rec.as_mut());
                         }
                         carry.clear();
                     }
@@ -2720,17 +3940,23 @@ mod engine {
                         i += 1;
                         continue;
                     }
-                    ring.push_packet(&data[i..i + TS], max_secs);
+                    ring.push_packet(&data[i..i + TS], max_secs, rec.as_mut());
                     i += TS;
                 }
                 carry.extend_from_slice(&data[i..]);
                 // watchdog: screen duplication sometimes hangs (fullscreen games, mode switches)
                 // while audio keeps flowing. No new video keyframe for 4 s -> restart the capture;
                 // the next session is stitched onto this buffer.
-                if ring.last_pts != wd_pts {
+                // (native capture: keyframes come by frame count, so a slow game has them further apart;
+                // count encoded frames there instead)
+                let nf = native_frames.as_ref().map(|f| f.load(Ordering::Relaxed)).unwrap_or(0);
+                if ring.last_pts != wd_pts || nf != wd_frames {
+                    if ring.last_pts != wd_pts {
+                        wd_keyframes += 1;
+                    }
+                    wd_frames = nf;
                     wd_pts = ring.last_pts;
                     wd_at = Instant::now();
-                    wd_keyframes += 1;
                     if wd_keyframes == 4 {
                         self.gfx_stalls.store(0, Ordering::SeqCst); // healthy session
                     }
@@ -2753,6 +3979,7 @@ mod engine {
                             let _ = writeln!(f, "watchdog: video stalled after {:?}, keyframes={wd_keyframes}", spawned.elapsed());
                         }
                     }
+                    drop(rec);
                     drop(ring);
                     self.kill_child();
                     break;
@@ -2768,7 +3995,15 @@ mod engine {
             for i in &inputs {
                 i.stop();
             }
-            let _ = err_thread.join();
+            if let Some(t) = err_thread {
+                let _ = t.join();
+            }
+            if let Some(n) = native_sess.take() {
+                *self.native_stop.lock().unwrap() = None;
+                let e = n.err.lock().unwrap().clone();
+                drop(n);
+                return e;
+            }
             let lines = err_lines.lock().unwrap().clone();
             lines.into_iter().rev().find(|l| !l.trim().is_empty()).map(|l| tidy_error(&l))
         }
@@ -2886,6 +4121,51 @@ mod engine {
     }
 
     impl Engine {
+        /// Start recording into `dir` (the stream that fills the replay buffer is also written to a file).
+        pub fn start_recording(&self, dir: &Path, game: Option<String>) -> Result<(), String> {
+            let mut rec = self.rec.lock().unwrap();
+            if rec.is_some() {
+                return Ok(());
+            }
+            if !matches!(*self.state.lock().unwrap(), State::Recording) {
+                return Err("The capture isn't running yet".into());
+            }
+            std::fs::create_dir_all(dir).map_err(|_| format!("Can't write to {}", dir.display()))?;
+            let stem = format!("Ferrocap_Recording_{}", sys::timestamp());
+            let part = dir.join(format!(".{stem}.part1.ts"));
+            let (tx, h) = Rec::open_part(&part).ok_or_else(|| format!("Can't write to {}", dir.display()))?;
+            let tracks = self.info.lock().unwrap().tracks.clone();
+            let size = { let i = self.info.lock().unwrap(); (i.width > 0 && i.height > 0).then_some((i.width, i.height)) };
+            *rec = Some(Rec {
+                size,
+                tx: Some(tx),
+                writer: Some(h),
+                buf: Vec::with_capacity(1 << 20),
+                waiting_key: true,
+                first_pts: None,
+                last_pts: 0,
+                part,
+                done: Vec::new(),
+                dir: dir.to_path_buf(),
+                stem,
+                tracks,
+                game,
+            });
+            Ok(())
+        }
+
+        /// Seconds recorded so far, or None when not recording.
+        pub fn recording_secs(&self) -> Option<f32> {
+            self.rec.lock().unwrap().as_ref().map(|r| r.secs())
+        }
+
+        /// Stop recording: closes the file(s). Turn them into .mp4 with `finish_recording`.
+        pub fn stop_recording(&self) -> Option<RecDone> {
+            let mut r = self.rec.lock().unwrap().take()?;
+            r.close_part();
+            Some(RecDone { parts: r.done, dir: r.dir, stem: r.stem, tracks: r.tracks, game: r.game })
+        }
+
         /// A clip made of several capture sessions (different sizes / sources / track layouts): each
         /// part is scaled to the current size (centered, never stretched) and joined, then encoded on
         /// the GPU. Slower than the lossless copy, so only used when the buffer really spans sessions.
@@ -2956,7 +4236,7 @@ mod engine {
             for t in 0..k {
                 cmd.arg("-map").arg(format!("[aout{t}]"));
             }
-            cmd.args(encoder_args(&enc, &kb, &max, &buf, &gop, false, s.quality, fps));
+            cmd.args(encoder_args(&enc, &kb, &max, &buf, &gop, false, s.quality, fps, 0));
             if k > 0 {
                 cmd.args(["-c:a", "aac", "-b:a", "160k"]);
             }
@@ -3009,6 +4289,18 @@ mod engine {
         }
     }
 
+    /// Set when the native capture couldn't start on this PC: ffmpeg's capture until Ferrocap restarts.
+    static NATIVE_FAILED: AtomicBool = AtomicBool::new(false);
+
+    /// Use Ferrocap's own capture (see `native`)? Not when the CPU encoder is forced, when it failed this
+    /// launch, or with FC_LEGACY=1 (troubleshooting: the old ffmpeg capture).
+    fn native_wanted(s: &Settings) -> bool {
+        s.encoder_pref != crate::settings::EncoderPref::Cpu
+            && !NATIVE_FAILED.load(Ordering::SeqCst)
+            && std::env::var_os("FC_LEGACY").is_none()
+            && crate::native::available().is_some()
+    }
+
     /// The ffmpeg encoder behind an encoder id. "h264_amf+mem" is AMF fed through system memory
     /// (see `video_filter`); everything else is the ffmpeg name itself.
     pub fn codec(encoder: &str) -> &str {
@@ -3030,9 +4322,35 @@ mod engine {
         }
     }
 
+    /// How often the screen is sampled for a clip of `fps`: twice the clip's rate (enough to never miss a
+    /// frame slot, which is what made clips choppy), but no more than the monitor shows; sampling every
+    /// refresh of a 280 Hz screen for a 60 fps clip only cost GPU time.
+    pub fn capture_rate(monitor_hz: u32, fps: u32) -> u32 {
+        if monitor_hz == 0 {
+            return fps;
+        }
+        monitor_hz.min(fps * 2).max(fps)
+    }
+
+    /// How much faster than its quality setting the encoder has to run to keep up in real time, from the
+    /// pixels per second it has to encode: 0 = as set, 1 = 1080p240 / 1440p120 / 4K60 class, 2 = 1440p240
+    /// and up. (A 3060 Ti on Ultra at 1440p240 fell behind: ffmpeg then padded the clip with copies,
+    /// "More than 10000 frames duplicated", and it looked choppy.)
+    pub fn speed_tier(w: u32, h: u32, fps: u32) -> u8 {
+        let mps = w as f64 * h as f64 * fps as f64 / 1e6;
+        if mps <= 260.0 {
+            0
+        } else if mps <= 560.0 {
+            1
+        } else {
+            2
+        }
+    }
+
     /// Encoder arguments. `live` = low-latency settings for the replay buffer; `fps` is the frame rate
-    /// being encoded (the heavier presets only keep up at lower rates).
-    pub fn encoder_args(encoder: &str, k: &str, max: &str, buf: &str, gop: &str, live: bool, q: crate::settings::Quality, fps: u32) -> Vec<String> {
+    /// being encoded (the heavier presets only keep up at lower rates); `speed` (see `speed_tier`) trades
+    /// encoder effort for speed without lowering the quality target.
+    pub fn encoder_args(encoder: &str, k: &str, max: &str, buf: &str, gop: &str, live: bool, q: crate::settings::Quality, fps: u32, speed: u8) -> Vec<String> {
         use crate::settings::Quality;
         let encoder = codec(encoder);
         // Each quality level really encodes differently now. (Before, every level used the same
@@ -3045,6 +4363,25 @@ mod engine {
             // p6 + full-res two-pass falls just behind at 240 fps)
             Quality::Ultra if fps <= 120 => ("15", "p6", "fullres", "20", true),
             Quality::Ultra => ("15", "p5", "qres", "20", true),
+        };
+        // In-game live replay buffer skips lookahead, temporal AQ, and multipass so NVENC stays strictly
+        // on the dedicated video ASIC and never competes with the game's 3D CUDA shaders.
+        let (preset, multipass, lookahead, temporal_aq) = if !live {
+            (preset, multipass, lookahead, temporal_aq)
+        } else {
+            let fast_preset = match q {
+                Quality::Low => "p2",
+                Quality::Balanced => "p3",
+                Quality::High | Quality::Ultra => "p4",
+            };
+            (fast_preset, "disabled", "0", false)
+        };
+        // faster encoder modes for high pixel rates: the quality target (cq) stays, the effort goes down
+        let (preset, multipass, lookahead, temporal_aq, spatial_aq) = match speed {
+            0 => (preset, multipass, lookahead, temporal_aq, q != Quality::Low),
+            1 => (if preset > "p4" { "p4" } else { preset }, "disabled", "0", false, q != Quality::Low),
+            2 => ("p2", "disabled", "0", false, false),
+            _ => ("p1", "disabled", "0", false, false),
         };
         let x264_crf = match q {
             Quality::Low => "26",
@@ -3061,7 +4398,7 @@ mod engine {
                     "-c:v", "h264_nvenc", "-preset", preset, "-tune", "hq", "-multipass", multipass, "-rc", "vbr", "-cq", cq,
                     "-b:v", k, "-maxrate", max, "-bufsize", buf, "-g", gop, "-bf", "0", "-rc-lookahead", lookahead,
                 ];
-                if q != Quality::Low {
+                if spatial_aq {
                     v.extend(["-spatial-aq", "1", "-aq-strength", "8"]);
                 }
                 if temporal_aq {
@@ -3070,11 +4407,11 @@ mod engine {
                 v
             }
             "h264_amf" => vec![
-                "-c:v", "h264_amf", "-usage", "transcoding", "-quality", if live { "balanced" } else { "quality" },
+                "-c:v", "h264_amf", "-usage", "transcoding", "-quality", if speed > 0 { "speed" } else if live { "balanced" } else { "quality" },
                 "-rc", "vbr_peak", "-b:v", k, "-maxrate", max, "-bufsize", buf, "-g", gop, "-bf", "0",
             ],
             "h264_qsv" => vec![
-                "-c:v", "h264_qsv", "-preset", if live { "faster" } else { "medium" }, "-b:v", k, "-maxrate", max,
+                "-c:v", "h264_qsv", "-preset", if speed > 0 { "veryfast" } else if live { "faster" } else { "medium" }, "-b:v", k, "-maxrate", max,
                 "-bufsize", buf, "-g", gop, "-bf", "0",
             ],
             // Windows' own hardware encoder (Media Foundation): works on any AMD / Intel / NVIDIA GPU, and
@@ -3099,6 +4436,136 @@ mod engine {
             out.extend(["-tune".into(), "zerolatency".into(), "-threads".into(), "2".into()]);
         }
         out
+    }
+
+    /// Turn a stopped recording into .mp4 files next to it (lossless remux; one file per part). Returns
+    /// (files, seconds, bytes) or an error.
+    pub fn finish_recording(r: RecDone) -> Result<(Vec<PathBuf>, f32, u64), String> {
+        let ffmpeg = sys::ffmpeg_path().ok_or("ffmpeg.exe not found")?;
+        let n = r.parts.len();
+        let mut out = Vec::new();
+        let (mut secs, mut bytes) = (0.0f32, 0u64);
+        let mut last_err = None;
+        for (i, (ts, s)) in r.parts.iter().enumerate() {
+            let stem = if n > 1 { format!("{} (part {})", r.stem, i + 1) } else { r.stem.clone() };
+            let path = sys::unique_path(&r.dir, &stem, "mp4");
+            let mut cmd = sys::quiet(&ffmpeg);
+            cmd.args(["-hide_banner", "-loglevel", "error", "-f", "mpegts", "-i"]).arg(ts);
+            cmd.args(["-map", "0", "-c", "copy"]);
+            for (t, name) in r.tracks.iter().enumerate() {
+                cmd.arg(format!("-metadata:s:a:{t}")).arg(format!("handler_name={name}"));
+                cmd.arg(format!("-disposition:a:{t}")).arg(if t == 0 { "default" } else { "0" });
+            }
+            cmd.arg("-metadata").arg(format!("title={}", r.game.clone().unwrap_or_default()));
+            cmd.args(["-metadata", "comment=Ferrocap recording", "-movflags", "+faststart", "-y"]).arg(&path);
+            cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+            match cmd.output() {
+                Ok(o) if o.status.success() => {
+                    let _ = std::fs::remove_file(ts);
+                    bytes += std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    secs += s;
+                    out.push(path);
+                }
+                Ok(o) => last_err = Some(tidy_error(String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("remux failed"))),
+                Err(e) => last_err = Some(e.to_string()),
+            }
+        }
+        if out.is_empty() {
+            return Err(last_err.unwrap_or_else(|| "Nothing was recorded".into()));
+        }
+        // several parts (the game changed size mid-recording): join them into one video
+        if out.len() > 1 {
+            let joined = sys::unique_path(&r.dir, &r.stem, "mp4");
+            match join_parts(&ffmpeg, &out, &joined, &r) {
+                Ok(()) => {
+                    for p in &out {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    bytes = std::fs::metadata(&joined).map(|m| m.len()).unwrap_or(bytes);
+                    out = vec![joined];
+                }
+                Err(e) => log::warn!("joining recording parts failed, keeping them apart: {e}"),
+            }
+        }
+        Ok((out, secs, bytes))
+    }
+
+    pub fn join_parts_test(parts: &[PathBuf], out: &Path) -> Result<(), String> {
+        let r = RecDone { parts: vec![], dir: PathBuf::new(), stem: String::new(), tracks: vec!["Mix".into()], game: None };
+        join_parts(&sys::ffmpeg_path().ok_or("no ffmpeg")?, parts, out, &r)
+    }
+
+    /// Join recording parts into one file: a straight copy when they share a format, otherwise each is
+    /// scaled into the first part's frame (black bars, never stretched) and encoded on the GPU.
+    fn join_parts(ffmpeg: &Path, parts: &[PathBuf], out: &Path, r: &RecDone) -> Result<(), String> {
+        let probes: Vec<crate::editor::Probe> = parts.iter().map(|p| crate::editor::probe(p).ok_or("can't read a part")).collect::<Result<_, _>>()?;
+        let same = probes.windows(2).all(|w| w[0].width == w[1].width && w[0].height == w[1].height && w[0].tracks.len() == w[1].tracks.len());
+        let mut cmd = sys::quiet(ffmpeg);
+        cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+        if same {
+            let list = out.with_extension("txt");
+            let body: String = parts.iter().map(|p| format!("file '{}'\n", p.display().to_string().replace('\'', "'\\''"))).collect();
+            std::fs::write(&list, body).map_err(|e| e.to_string())?;
+            cmd.args(["-f", "concat", "-safe", "0", "-i"]).arg(&list).args(["-map", "0", "-c", "copy"]);
+            for (t, name) in r.tracks.iter().enumerate() {
+                cmd.arg(format!("-metadata:s:a:{t}")).arg(format!("handler_name={name}"));
+            }
+            cmd.args(["-movflags", "+faststart"]).arg(out);
+            let o = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).output().map_err(|e| e.to_string());
+            let _ = std::fs::remove_file(&list);
+            let o = o?;
+            return if o.status.success() { Ok(()) } else { Err(tidy_error(String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("join failed"))) };
+        }
+        let (w, h) = (probes[0].width.max(2) & !1, probes[0].height.max(2) & !1);
+        let fps = probes.iter().map(|p| p.fps).fold(0.0f64, f64::max).clamp(24.0, 240.0).round() as u32;
+        let k = probes.iter().map(|p| p.tracks.len()).min().unwrap_or(0);
+        let mut fc = String::new();
+        let mut cat = String::new();
+        for (i, p) in parts.iter().enumerate() {
+            cmd.arg("-i").arg(p);
+            fc.push_str(&format!("[{i}:v:0]setpts=PTS-STARTPTS,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=nv12[v{i}];"));
+            cat.push_str(&format!("[v{i}]"));
+            for t in 0..k {
+                fc.push_str(&format!("[{i}:a:{t}]asetpts=PTS-STARTPTS,aresample=48000:async=1[a{i}_{t}];"));
+                cat.push_str(&format!("[a{i}_{t}]"));
+            }
+        }
+        fc.push_str(&cat);
+        fc.push_str(&format!("concat=n={}:v=1:a={k}[vout]", parts.len()));
+        for t in 0..k {
+            fc.push_str(&format!("[aout{t}]"));
+        }
+        cmd.arg("-filter_complex").arg(&fc).args(["-map", "[vout]"]);
+        for t in 0..k {
+            cmd.arg("-map").arg(format!("[aout{t}]"));
+        }
+        let s = if crate::app::core_ready() { crate::app::core().settings() } else { crate::settings::Settings::default() };
+        let enc = s.encoder_pref.codec().map(String::from).or(s.encoder.clone()).unwrap_or_else(|| "libx264".into());
+        let kbps = s.video_kbps(w, h);
+        cmd.args(encoder_args(&enc, &format!("{kbps}k"), &format!("{}k", kbps * 3 / 2), &format!("{}k", kbps * 2), &fps.to_string(), false, s.quality, fps, 0));
+        if k > 0 {
+            cmd.args(["-c:a", "aac", "-b:a", "160k"]);
+        }
+        for (t, name) in r.tracks.iter().take(k).enumerate() {
+            cmd.arg(format!("-metadata:s:a:{t}")).arg(format!("handler_name={name}"));
+        }
+        cmd.args(["-metadata", "comment=Ferrocap recording", "-movflags", "+faststart"]).arg(out);
+        crate::app::hud_set(crate::app::HudPhase::Working { title: "Saving recording".into(), detail: "Joining the parts into one video".into(), progress: None });
+        let o = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).output().map_err(|e| e.to_string())?;
+        if o.status.success() { Ok(()) } else { Err(tidy_error(String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("join failed"))) }
+    }
+
+    /// Recordings left unfinished (Ferrocap closed or crashed while recording): turn them into .mp4.
+    pub fn recover_recordings(dir: &Path) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if let Some(stem) = name.strip_prefix('.').and_then(|n| n.strip_suffix(".ts")) {
+                let stem = stem.split(".part").next().unwrap_or(stem).to_string();
+                let r = RecDone { parts: vec![(e.path(), 0.0)], dir: dir.to_path_buf(), stem: format!("{stem} (recovered)"), tracks: vec![], game: None };
+                let _ = finish_recording(r);
+            }
+        }
     }
 
     pub fn tidy_error(l: &str) -> String {
@@ -3192,6 +4659,10 @@ mod engine {
             "h264_qsv+mem" => "Quick Sync (copy)",
             "h264_mf" => "GPU (Windows)",
             "libx264" => "x264 CPU",
+            "native_nvenc" => "NVENC",
+            "native_amf" => "AMF",
+            "native_qsv" => "Quick Sync",
+            "native_gpu" => "GPU",
             _ => "detecting",
         }
     }
@@ -3257,13 +4728,19 @@ mod badge {
         .as_ref()
     }
 
-    /// The rounded app logo, premultiplied, at its full resolution.
-    fn logo() -> &'static Option<Pixmap> {
-        static L: OnceLock<Option<Pixmap>> = OnceLock::new();
-        L.get_or_init(|| {
-            let img = image::load_from_memory(include_bytes!("../assets/icon-rounded.png")).ok()?.to_rgba8();
-            let (w, h) = img.dimensions();
-            let mut data = img.into_raw();
+    /// The rounded app logo in the current theme's colours, premultiplied.
+    fn logo() -> Option<std::sync::Arc<Pixmap>> {
+        static L: std::sync::Mutex<Option<(u8, std::sync::Arc<Pixmap>)>> = std::sync::Mutex::new(None);
+        let theme = crate::theme::current_theme_index();
+        let mut g = L.lock().unwrap();
+        if let Some((t, p)) = g.as_ref() {
+            if *t == theme {
+                return Some(p.clone());
+            }
+        }
+        let p = std::sync::Arc::new((|| {
+            let (data, w, h) = crate::theme::logo_rgba(256, true);
+            let mut data = data;
             for px in data.chunks_exact_mut(4) {
                 let a = px[3] as u32;
                 for c in &mut px[..3] {
@@ -3271,7 +4748,9 @@ mod badge {
                 }
             }
             Pixmap::from_vec(data, tiny_skia::IntSize::from_wh(w, h)?)
-        })
+        })()?);
+        *g = Some((theme, p.clone()));
+        Some(p)
     }
 
     pub fn ensure_running() {
@@ -3307,6 +4786,7 @@ mod badge {
             }
             let mut anim = Anim::default();
             let mut shown = false;
+            let mut raised_at = std::time::Instant::now();
             loop {
                 let mut msg: MSG = std::mem::zeroed();
                 while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
@@ -3315,6 +4795,14 @@ mod badge {
                 let hud = core().hud.lock().unwrap().clone();
                 match frame(hwnd, hud, &mut anim) {
                     true => {
+                        // Put it at the very top of the always-on-top windows each time it appears, and
+                        // again a few times a second while it's up: a fullscreen game (Rocket League) is
+                        // always-on-top too, and the newest one wins, so the card sat hidden behind it.
+                        // Never activated, so the game keeps focus and stays fullscreen.
+                        if !shown || raised_at.elapsed() >= Duration::from_millis(250) {
+                            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
+                            raised_at = std::time::Instant::now();
+                        }
                         if !shown {
                             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                             shown = true;
@@ -3383,6 +4871,12 @@ mod badge {
             }
             let now = Instant::now();
             let in_t = now.duration_since(anim.shown_at.unwrap_or(now)).as_secs_f32();
+            // never leave a "working" card up for good, whatever happened to the job behind it
+            if matches!(h.phase, HudPhase::Working { .. }) && h.since.elapsed() > Duration::from_secs(600) {
+                *core().hud.lock().unwrap() = None;
+                *anim = Anim::default();
+                return false;
+            }
             let done = !matches!(h.phase, HudPhase::Working { .. });
             if done && anim.done_at.is_none() {
                 anim.done_at = Some(h.since);
@@ -3486,7 +4980,7 @@ mod badge {
         if let Some(l) = logo() {
             let k = isz / l.width() as f32;
             let t = Transform::from_row(k, 0.0, 0.0, k, ix, iy);
-            pm.draw_pixmap(0, 0, l.as_ref(), &PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() }, t, None);
+            pm.draw_pixmap(0, 0, l.as_ref().as_ref(), &PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() }, t, None);
         }
 
         // text
@@ -3706,6 +5200,7 @@ mod hotkeys {
     const SUSPEND: u32 = WM_APP + 2;
     const ID_CLIP: i32 = 1;
     const ID_SHOT: i32 = 2;
+    const ID_REC: i32 = 3;
 
     fn mods(k: &Hotkey) -> HOT_KEY_MODIFIERS {
         let mut m = MOD_NOREPEAT;
@@ -3725,6 +5220,7 @@ mod hotkeys {
         unsafe {
             UnregisterHotKey(std::ptr::null_mut(), ID_CLIP);
             UnregisterHotKey(std::ptr::null_mut(), ID_SHOT);
+            UnregisterHotKey(std::ptr::null_mut(), ID_REC);
             let s = core().settings();
             set_keyhook(s.snip_override);
             let mut errs = Vec::new();
@@ -3735,6 +5231,12 @@ mod hotkeys {
                 && RegisterHotKey(std::ptr::null_mut(), ID_SHOT, mods(&s.shot_key), s.shot_key.vk) == 0
             {
                 errs.push(format!("{} is already used by another app", s.shot_key.label()));
+            }
+            if s.record_key != s.clip_key
+                && s.record_key != s.shot_key
+                && RegisterHotKey(std::ptr::null_mut(), ID_REC, mods(&s.record_key), s.record_key.vk) == 0
+            {
+                errs.push(format!("{} is already used by another app", s.record_key.label()));
             }
             *core().hotkey_error.lock().unwrap() = if errs.is_empty() { None } else { Some(errs.join(" · ")) };
             core().repaint();
@@ -3867,6 +5369,7 @@ mod hotkeys {
                         WM_HOTKEY => match msg.wParam as i32 {
                             ID_CLIP => core().save_clip(),
                             ID_SHOT => core().screenshot(),
+                            ID_REC => core().toggle_recording(),
                             _ => {}
                         },
                         RELOAD => register_all(),
@@ -3928,18 +5431,27 @@ mod tray {
 
     /// The black logo with rounded corners (taskbar, tray, File Explorer).
     pub fn rounded_rgba(size: u32) -> (Vec<u8>, u32, u32) {
-        let img = image::load_from_memory(include_bytes!("../assets/icon-rounded.png")).expect("icon").to_rgba8();
-        let img = image::imageops::resize(&img, size, size, image::imageops::FilterType::Lanczos3);
-        let (w, h) = img.dimensions();
-        (img.into_raw(), w, h)
+        crate::theme::logo_rgba(size, true)
+    }
+
+    /// Put the tray icon in the current theme's colours.
+    pub fn update_icon() {
+        TRAY.with(|t| {
+            if let Some(icon) = t.borrow().as_ref() {
+                let (rgba, w, h) = rounded_rgba(32);
+                if let Ok(i) = tray_icon::Icon::from_rgba(rgba, w, h) {
+                    let _ = icon.set_icon(Some(i));
+                }
+            }
+        });
     }
 
     /// The transparent logo, scaled to `fill` of a `size`×`size` canvas (no background).
     #[allow(dead_code)]
     pub fn logo_rgba(size: u32, fill: f32) -> (Vec<u8>, u32, u32) {
-        let logo = image::load_from_memory(include_bytes!("../assets/logo.png")).expect("logo").to_rgba8();
         let inner = ((size as f32) * fill).round().max(8.0) as u32;
-        let small = image::imageops::resize(&logo, inner, inner, image::imageops::FilterType::Lanczos3);
+        let (raw, _, _) = crate::theme::logo_rgba(inner, false);
+        let small = image::RgbaImage::from_raw(inner, inner, raw).unwrap_or_else(|| image::RgbaImage::new(inner, inner));
         let mut canvas = image::RgbaImage::new(size, size);
         let off = ((size - inner) / 2) as i64;
         image::imageops::overlay(&mut canvas, &small, off, off);
@@ -3948,10 +5460,7 @@ mod tray {
 
     #[allow(dead_code)]
     pub fn icon_rgba(size: u32) -> (Vec<u8>, u32, u32) {
-        let img = image::load_from_memory(include_bytes!("../assets/icon.png")).expect("icon").to_rgba8();
-        let img = image::imageops::resize(&img, size, size, image::imageops::FilterType::Lanczos3);
-        let (w, h) = img.dimensions();
-        (img.into_raw(), w, h)
+        crate::theme::logo_rgba(size, true)
     }
 
     pub fn create() {
@@ -4708,14 +6217,17 @@ mod editor {
         fn start_video(&self, t: f64, tx: mpsc::SyncSender<Frame>) -> Dec {
             let stop = Arc::new(AtomicBool::new(false));
             let pid = Arc::new(AtomicU32::new(0));
-            // play high-refresh clips at their real frame rate (up to 240) at normal preview sizes
-            let px = self.pw * self.ph;
-            let cap = if px <= 1_100_000 { 240.0 } else if px <= 2_100_000 { 120.0 } else { 60.0 };
-            let (pw, ph, pf) = (self.pw, self.ph, self.pf.min(cap));
-            // "area" is sharp for shrinking and cheaper than lanczos, which matters above 120 fps
-            let flags = if pf > 120.0 { "area" } else { "lanczos" };
+            // Decode at the rate the preview is actually shown (Ferrocap draws at most 60 fps): decoding a
+            // 240 fps clip at 240 pushed ~0.9 GB/s of pictures to the app for frames nobody saw, and with
+            // a game running the player fell behind and the preview stuttered. The saved clip keeps all
+            // of its frames; this is only the preview.
+            let (pw, ph, pf) = (self.pw, self.ph, self.pf.min(60.0));
+            let flags = "area";
             let args: Vec<String> = [
-                "-hide_banner", "-loglevel", "error", "-hwaccel", "auto", "-ss", &format!("{t:.3}"), "-i",
+                // (no -hwaccel: for a preview-sized picture the CPU decoder starts twice as fast, 0.24 s
+                // instead of 0.53 s to the first frame, and keeps up better: copying each frame back from
+                // the graphics card cost more than decoding it)
+                "-hide_banner", "-loglevel", "error", "-threads", "0", "-ss", &format!("{t:.3}"), "-i",
                 &self.path.to_string_lossy(), "-map", "0:v:0", "-vf", &format!("fps={pf},scale={pw}:{ph}:flags={flags}"),
                 "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1",
             ]
@@ -5221,7 +6733,7 @@ mod editor {
                 let k = format!("{kbps}k");
                 let max = format!("{}k", if limit_mb.is_some() { kbps } else { kbps * 3 / 2 });
                 let buf = format!("{}k", kbps * 2);
-                let mut ea = crate::engine::encoder_args(&enc, &k, &max, &buf, &gop, false, s.quality, out_fps.round() as u32);
+                let mut ea = crate::engine::encoder_args(&enc, &k, &max, &buf, &gop, false, s.quality, out_fps.round() as u32, 0);
                 if limit_mb.is_some() && enc == "libx264" {
                     // crf ignores the size budget: use plain bitrate mode
                     if let Some(i) = ea.iter().position(|a| a == "-crf") {
@@ -5988,7 +7500,7 @@ mod editor {
             }
             cmd.args(["-hide_banner", "-loglevel", "error", "-hwaccel", "auto", "-i"]).arg(&path);
             cmd.args(["-map", "0:v:0", "-map", "0:a?", "-vf", &format!("tmix=frames={frames},fps={out_fps},format=yuv420p")]);
-            cmd.args(crate::engine::encoder_args(&enc, &format!("{kbps}k"), &format!("{}k", kbps * 3 / 2), &format!("{}k", kbps * 2), &gop, false, s.quality, out_fps.round() as u32));
+            cmd.args(crate::engine::encoder_args(&enc, &format!("{kbps}k"), &format!("{}k", kbps * 3 / 2), &format!("{}k", kbps * 2), &gop, false, s.quality, out_fps.round() as u32, 0));
             cmd.args(["-c:a", "copy", "-map_metadata", "0", "-movflags", "+faststart", "-y"]).arg(&tmp);
             cmd.args(["-progress", "pipe:1", "-nostats"]);
             cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
@@ -6064,9 +7576,13 @@ mod app {
     /// Show the badge (when the setting is on).
     pub fn hud_set(phase: HudPhase) {
         if let Some(c) = CORE.get() {
-            // looking at Ferrocap itself: its own in-app notification says it, no need for both
-            if c.settings().save_hud && !sys::own_window_foreground() {
-                *c.hud.lock().unwrap() = Some(Hud { phase, since: Instant::now() });
+            // looking at Ferrocap itself: its own in-app notification says it, no need for both. But a
+            // notification already up always gets its next step (it used to stay on "Rendering clip"
+            // forever when Ferrocap was in front by the time the clip finished).
+            let mut hud = c.hud.lock().unwrap();
+            if hud.is_some() || (c.settings().save_hud && !sys::own_window_foreground()) {
+                *hud = Some(Hud { phase, since: Instant::now() });
+                drop(hud);
                 crate::badge::ensure_running();
             }
         }
@@ -6128,6 +7644,10 @@ mod app {
         core
     }
 
+    pub fn core_ready() -> bool {
+        CORE.get().is_some()
+    }
+
     pub fn core() -> &'static Arc<Core> {
         CORE.get().expect("core not initialised")
     }
@@ -6185,7 +7705,7 @@ mod app {
             }
             new.save();
             self.engine.update_settings(&new);
-            if old.clip_key != new.clip_key || old.shot_key != new.shot_key || old.snip_override != new.snip_override {
+            if old.clip_key != new.clip_key || old.shot_key != new.shot_key || old.record_key != new.record_key || old.snip_override != new.snip_override {
                 hotkeys::reload();
             }
             if old.start_with_windows != new.start_with_windows {
@@ -6291,6 +7811,55 @@ mod app {
             });
         }
 
+        /// Folder recordings go to: a "Recordings" collection in the clips folder.
+        pub fn recordings_dir(&self) -> PathBuf {
+            self.settings().clips_dir.join("Recordings")
+        }
+
+        /// Start a recording, or stop the one in progress and save it.
+        pub fn toggle_recording(&'static self) {
+            let s = self.settings();
+            if self.engine.recording_secs().is_some() {
+                let Some(r) = self.engine.stop_recording() else { return };
+                if s.sound {
+                    sys::play(sys::Sound::Clip);
+                }
+                hud_set(HudPhase::Working { title: "Saving recording".into(), detail: format!("{:.0} s", r.parts.iter().map(|p| p.1).sum::<f32>()), progress: None });
+                self.repaint();
+                std::thread::spawn(move || match crate::engine::finish_recording(r) {
+                    Ok((files, secs, bytes)) => {
+                        let len = format!("{}:{:02}", secs as u32 / 60, secs as u32 % 60);
+                        hud_set(HudPhase::Done { title: "Recording saved".into(), detail: format!("{len} · {}", sys::human_bytes(bytes)) });
+                        let name = files[0].file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                        self.toast(ToastKind::Clip, "Recording saved", format!("{len} · {} · {name}", sys::human_bytes(bytes)), files.first().cloned());
+                        self.library_dirty.store(true, Ordering::SeqCst);
+                    }
+                    Err(e) => {
+                        if s.sound {
+                            sys::play(sys::Sound::Error);
+                        }
+                        hud_set(HudPhase::Failed { detail: e.clone() });
+                        self.toast(ToastKind::Error, "Couldn't save the recording", e, None);
+                    }
+                });
+            } else {
+                let game = crate::procs::game_name();
+                match self.engine.start_recording(&self.recordings_dir(), game) {
+                    Ok(()) => {
+                        if s.sound {
+                            sys::play(sys::Sound::Shot);
+                        }
+                        hud_set(HudPhase::Done { title: "Recording".into(), detail: format!("Press {} again to stop", s.record_key.label()) });
+                    }
+                    Err(e) => {
+                        hud_set(HudPhase::Failed { detail: e.clone() });
+                        self.toast(ToastKind::Error, "Couldn't start recording", e, None);
+                    }
+                }
+            }
+            self.repaint();
+        }
+
         pub fn toggle_pause(&self) {
             let mut s = self.settings();
             s.paused = !s.paused;
@@ -6315,7 +7884,7 @@ mod theme {
         Stroke, StrokeKind, Ui, Vec2, pos2, text::LayoutJob, vec2,
     };
 
-    use crate::settings::ThemeId;
+    use crate::settings::{CustomTheme, ThemeId};
 
     #[derive(Clone, Copy)]
     pub struct Pal {
@@ -6342,6 +7911,172 @@ mod theme {
     }
 
     static THEME: AtomicU8 = AtomicU8::new(0);
+    static CUSTOM: std::sync::RwLock<CustomTheme> = std::sync::RwLock::new(CustomTheme {
+        accent: [0x8b, 0x5c, 0xf6],
+        surface: [0x8b, 0x5c, 0xf6],
+        tint: 0.30,
+        lift: 0.35,
+    });
+
+    pub fn set_custom(c: CustomTheme) {
+        if let Ok(mut g) = CUSTOM.write() {
+            *g = c;
+        }
+    }
+
+    pub fn current_custom() -> CustomTheme {
+        CUSTOM.read().map(|g| *g).unwrap_or_default()
+    }
+
+    pub fn rgb_to_hsv(c: [u8; 3]) -> (f32, f32, f32) {
+        let (r, g, b) = (c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0);
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let d = max - min;
+        let h = if d < 1e-6 {
+            0.0
+        } else if (max - r).abs() < 1e-6 {
+            ((g - b) / d).rem_euclid(6.0) / 6.0
+        } else if (max - g).abs() < 1e-6 {
+            ((b - r) / d + 2.0) / 6.0
+        } else {
+            ((r - g) / d + 4.0) / 6.0
+        };
+        let s = if max < 1e-6 { 0.0 } else { d / max };
+        (h.clamp(0.0, 1.0), s.clamp(0.0, 1.0), max.clamp(0.0, 1.0))
+    }
+
+    pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
+        let h = h.rem_euclid(1.0) * 6.0;
+        let s = s.clamp(0.0, 1.0);
+        let v = v.clamp(0.0, 1.0);
+        let c = v * s;
+        let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+        let m = v - c;
+        let (r, g, b) = match h as u32 {
+            0 => (c, x, 0.0),
+            1 => (x, c, 0.0),
+            2 => (0.0, c, x),
+            3 => (0.0, x, c),
+            4 => (x, 0.0, c),
+            _ => (c, 0.0, x),
+        };
+        [((r + m) * 255.0).round() as u8, ((g + m) * 255.0).round() as u8, ((b + m) * 255.0).round() as u8]
+    }
+
+    pub fn parse_hex_rgb(s: &str) -> Option<[u8; 3]> {
+        let s = s.trim().trim_start_matches('#');
+        if s.len() == 6 {
+            let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+            Some([r, g, b])
+        } else if s.len() == 3 {
+            let r = u8::from_str_radix(&s[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&s[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&s[2..3], 16).ok()? * 17;
+            Some([r, g, b])
+        } else {
+            None
+        }
+    }
+
+    pub fn current_theme_index() -> u8 {
+        THEME.load(Ordering::Relaxed)
+    }
+
+    /// The Ferrocap logo in the current theme's colours: on the dark rounded tile (`tile`) or just the
+    /// mark. The F runs from white at the top into the theme's accent (neutral silver on the default
+    /// theme); the record dot stays red. Straight RGBA, `size` x `size`. Cached per theme and size.
+    pub fn logo_rgba(size: u32, tile: bool) -> (Vec<u8>, u32, u32) {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        static CACHE: std::sync::OnceLock<Mutex<HashMap<(u8, [u8; 3], u32, bool), Vec<u8>>>> = std::sync::OnceLock::new();
+        let theme = THEME.load(Ordering::Relaxed);
+        let size = size.max(8);
+        let id = ThemeId::ALL[theme as usize % ThemeId::ALL.len()];
+        let accent = palette(id).accent;
+        let accent_key = if id == ThemeId::Custom { [accent.r(), accent.g(), accent.b()] } else { [0, 0, 0] };
+        let key = (theme, accent_key, size, tile);
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(v) = cache.lock().unwrap().get(&key) {
+            return (v.clone(), size, size);
+        }
+        let lerp = |a: [f32; 3], b: [f32; 3], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+        let c3 = |c: Color32| [c.r() as f32, c.g() as f32, c.b() as f32];
+        let white = [255.0f32, 255.0, 255.0];
+        // gradient stops along the F (canvas fraction): white, light, accent, deeper accent
+        let (mid, main, deep, glow) = if id == ThemeId::Ferro {
+            ([232.0, 232.0, 236.0], [178.0, 178.0, 186.0], [128.0, 128.0, 136.0], [200.0, 200.0, 210.0])
+        } else {
+            let a = c3(accent);
+            (lerp(white, a, 0.45), a, [a[0] * 0.86, a[1] * 0.86, a[2] * 0.86], a)
+        };
+        let stops: [(f32, [f32; 3]); 5] = [(0.0, white), (0.24, white), (0.47, mid), (0.66, main), (1.0, deep)];
+        let grad = |t: f32| {
+            for w in stops.windows(2) {
+                if t <= w[1].0 {
+                    return lerp(w[0].1, w[1].1, ((t - w[0].0) / (w[1].0 - w[0].0)).clamp(0.0, 1.0));
+                }
+            }
+            deep
+        };
+        let load = |b: &[u8]| {
+            let img = image::load_from_memory(b).map(|i| i.to_rgba8()).unwrap_or_else(|_| image::RgbaImage::new(1, 1));
+            image::imageops::resize(&img, size, size, image::imageops::FilterType::Lanczos3)
+        };
+        let (mask, dot) = if tile {
+            (load(include_bytes!("../assets/tile-mask.png")), load(include_bytes!("../assets/tile-dot.png")))
+        } else {
+            (load(include_bytes!("../assets/logo-mask.png")), load(include_bytes!("../assets/logo-dot.png")))
+        };
+        let mut out = if tile { load(include_bytes!("../assets/tile-bg.png")) } else { image::RgbaImage::new(size, size) };
+        // straight-alpha "over"
+        let over = |d: &mut image::Rgba<u8>, c: [f32; 3], a: f32| {
+            if a <= 0.0 {
+                return;
+            }
+            let da = d[3] as f32 / 255.0;
+            let oa = a + da * (1.0 - a);
+            for i in 0..3 {
+                d[i] = ((c[i] * a + d[i] as f32 * da * (1.0 - a)) / oa).round().clamp(0.0, 255.0) as u8;
+            }
+            d[3] = (oa * 255.0).round() as u8;
+        };
+        if tile {
+            let g = load(include_bytes!("../assets/tile-glow.png"));
+            for (d, s) in out.pixels_mut().zip(g.pixels()) {
+                if d[3] > 0 {
+                    over(d, glow, s[3] as f32 / 255.0 * if id == ThemeId::Ferro { 0.6 } else { 1.0 });
+                }
+            }
+        }
+        // the F's own height, so the gradient sits the same on the tile and the bare mark
+        let rows: Vec<u32> = (0..size).filter(|&y| (0..size).any(|x| mask.get_pixel(x, y)[3] > 24)).collect();
+        let (y0, y1) = (rows.first().copied().unwrap_or(0) as f32, rows.last().copied().unwrap_or(size - 1) as f32);
+        for y in 0..size {
+            let tf = ((y as f32 - y0) / (y1 - y0).max(1.0)).clamp(0.0, 1.0);
+            let base = grad(0.19 + 0.62 * tf);
+            for x in 0..size {
+                let m = mask.get_pixel(x, y);
+                if m[3] == 0 {
+                    continue;
+                }
+                let lit = lerp(base, white, m[0] as f32 / 255.0 * 0.9);
+                over(out.get_pixel_mut(x, y), lit, m[3] as f32 / 255.0);
+            }
+        }
+        for (d, s) in out.pixels_mut().zip(dot.pixels()) {
+            over(d, [s[0] as f32, s[1] as f32, s[2] as f32], s[3] as f32 / 255.0);
+        }
+        let v = out.into_raw();
+        let mut g = cache.lock().unwrap();
+        if g.len() > 64 {
+            g.clear();
+        }
+        g.insert(key, v.clone());
+        (v, size, size)
+    }
 
     pub fn set_theme(t: ThemeId) {
         THEME.store(t as u8, Ordering::Relaxed);
@@ -6351,10 +8086,17 @@ mod theme {
     pub const TRACK_COLORS: [Color32; 6] =
         [rgb(0x22c55e), rgb(0x3b82f6), rgb(0xfacc15), rgb(0xff7a59), rgb(0xa78bfa), rgb(0x22d3ee)];
 
+    pub fn current_theme() -> ThemeId {
+        ThemeId::ALL[THEME.load(Ordering::Relaxed) as usize % ThemeId::ALL.len()]
+    }
+
     pub fn palette(t: ThemeId) -> Pal {
         let base = |bg: u32, bg2: u32, panel: u32, panel2: u32, panel3: u32, line: u32, line2: u32| {
             (rgb(bg), rgb(bg2), rgb(panel), rgb(panel2), rgb(panel3), rgb(line), rgb(line2))
         };
+        let mut text = rgb(0xededf0);
+        let mut muted = rgb(0x9c9ca6);
+        let mut dim = rgb(0x5f5f68);
         let (bg, bg2, panel, panel2, panel3, line, line2, accent, accent2, ink, glow) = match t {
             ThemeId::Ferro => {
                 let b = base(0x0c0a09, 0x0f0d0c, 0x151312, 0x1b1817, 0x25211f, 0x211e1c, 0x2d2926);
@@ -6372,6 +8114,88 @@ mod theme {
                 let b = base(0x0d0e0d, 0x111311, 0x171917, 0x1d201d, 0x272b27, 0x242824, 0x323732);
                 (b.0, b.1, b.2, b.3, b.4, b.5, b.6, rgb(0x22c55e), rgb(0xbef264), rgb(0x04130a), [rgb(0x15603a), rgb(0x22c55e), rgb(0xecfccb)])
             }
+            ThemeId::Crimson => {
+                let b = base(0x0e0a0b, 0x120d0e, 0x191213, 0x201718, 0x2b1f21, 0x261b1d, 0x352629);
+                (b.0, b.1, b.2, b.3, b.4, b.5, b.6, rgb(0xef3b4a), rgb(0xff9aa2), rgb(0x160305), [rgb(0x7a0d1c), rgb(0xef3b4a), rgb(0xffd6da)])
+            }
+            ThemeId::Amethyst => {
+                let b = base(0x0d0b10, 0x110e15, 0x17141d, 0x1e1a26, 0x2a2434, 0x25202e, 0x342d40);
+                (b.0, b.1, b.2, b.3, b.4, b.5, b.6, rgb(0xa855f7), rgb(0xd8b4fe), rgb(0x0f0518), [rgb(0x4c1d95), rgb(0xa855f7), rgb(0xf3e8ff)])
+            }
+            ThemeId::Sakura => {
+                let b = base(0x100b0e, 0x140e12, 0x1b1419, 0x231a20, 0x30232c, 0x2a1f27, 0x3a2a35);
+                (b.0, b.1, b.2, b.3, b.4, b.5, b.6, rgb(0xf472b6), rgb(0xfbcfe8), rgb(0x1a0510), [rgb(0x9d174d), rgb(0xf472b6), rgb(0xfdf2f8)])
+            }
+            ThemeId::Gold => {
+                let b = base(0x0e0d0a, 0x12110d, 0x191713, 0x201e18, 0x2c2920, 0x26231b, 0x363126);
+                (b.0, b.1, b.2, b.3, b.4, b.5, b.6, rgb(0xfbbf24), rgb(0xfde68a), rgb(0x150f00), [rgb(0x854d0e), rgb(0xfbbf24), rgb(0xfef9c3)])
+            }
+            ThemeId::Lagoon => {
+                let b = base(0x0a0d0e, 0x0d1213, 0x12191a, 0x182022, 0x212c2e, 0x1d2628, 0x2a3638);
+                (b.0, b.1, b.2, b.3, b.4, b.5, b.6, rgb(0x14b8a6), rgb(0x99f6e4), rgb(0x01110f), [rgb(0x115e59), rgb(0x14b8a6), rgb(0xccfbf1)])
+            }
+            ThemeId::Frost => {
+                let b = base(0x0b0d11, 0x0f1217, 0x151920, 0x1b2029, 0x262d39, 0x212733, 0x2f3746);
+                (b.0, b.1, b.2, b.3, b.4, b.5, b.6, rgb(0x88c0ff), rgb(0xe0f2fe), rgb(0x04101e), [rgb(0x2b4c7e), rgb(0x88c0ff), rgb(0xf0f9ff)])
+            }
+            ThemeId::Synthwave => {
+                let b = base(0x0b0714, 0x100a1c, 0x160f26, 0x1e1533, 0x2a1e47, 0x271d3d, 0x3b2c5c);
+                text = rgb(0xf5ecff);
+                muted = rgb(0xb09dc9);
+                dim = rgb(0x6e5b88);
+                (b.0, b.1, b.2, b.3, b.4, b.5, b.6, rgb(0xff2e97), rgb(0x22d3ee), rgb(0x180412), [rgb(0x9d174d), rgb(0xff2e97), rgb(0x22d3ee)])
+            }
+            ThemeId::Aurora => {
+                let b = base(0x070b11, 0x0a1018, 0x0f1722, 0x15202e, 0x1e2c3e, 0x1a2738, 0x26384f);
+                text = rgb(0xedf7fb);
+                muted = rgb(0x8faab8);
+                dim = rgb(0x526978);
+                (b.0, b.1, b.2, b.3, b.4, b.5, b.6, rgb(0x2dd4bf), rgb(0xa78bfa), rgb(0x031412), [rgb(0x0f766e), rgb(0x38bdf8), rgb(0xc084fc)])
+            }
+            ThemeId::Phosphor => {
+                let b = base(0x050906, 0x070d08, 0x0b140d, 0x101c13, 0x17281b, 0x142619, 0x1f3a26);
+                text = rgb(0xd9ffe0);
+                muted = rgb(0x76b884);
+                dim = rgb(0x3e6b48);
+                (b.0, b.1, b.2, b.3, b.4, b.5, b.6, rgb(0x39ff14), rgb(0xffb000), rgb(0x031104), [rgb(0x14532d), rgb(0x39ff14), rgb(0xbbf7d0)])
+            }
+            ThemeId::Matcha => {
+                let b = base(0x0c0f0c, 0x101410, 0x161b16, 0x1d241d, 0x273027, 0x222b22, 0x303c30);
+                text = rgb(0xf0efe8);
+                muted = rgb(0xa1ab9e);
+                dim = rgb(0x636e60);
+                (b.0, b.1, b.2, b.3, b.4, b.5, b.6, rgb(0x8fd19e), rgb(0xeadfc4), rgb(0x09130b), [rgb(0x2f5e3d), rgb(0x8fd19e), rgb(0xf5f0e1)])
+            }
+            ThemeId::Custom => {
+                let ct = current_custom();
+                let acc = Color32::from_rgb(ct.accent[0], ct.accent[1], ct.accent[2]);
+                let (ah, asat, aval) = rgb_to_hsv(ct.accent);
+                let a2 = hsv_to_rgb((ah + 0.08) % 1.0, (asat * 0.62).clamp(0.12, 0.85), (aval + 0.25).min(1.0));
+                let acc2 = Color32::from_rgb(a2[0], a2[1], a2[2]);
+                let (sh, ssat, _) = rgb_to_hsv(ct.surface);
+                let srgb = hsv_to_rgb(sh, ssat.max(0.25), 0.55);
+                let sc = Color32::from_rgb(srgb[0], srgb[1], srgb[2]);
+                let tint = ct.tint.clamp(0.0, 1.0);
+                let lift = ct.lift.clamp(0.0, 1.0);
+                let step = |l: f32, t_mul: f32| -> Color32 {
+                    let g = (l * 255.0).round().clamp(0.0, 255.0) as u8;
+                    mix(Color32::from_rgb(g, g, g), sc, tint * t_mul)
+                };
+                let b0 = 0.025 + lift * 0.055;
+                let bg = step(b0, 0.14);
+                let bg2 = step(b0 + 0.015, 0.16);
+                let panel = step(b0 + 0.036, 0.19);
+                let panel2 = step(b0 + 0.062, 0.22);
+                let panel3 = step(b0 + 0.098, 0.25);
+                let line = step(b0 + 0.088, 0.26);
+                let line2 = step(b0 + 0.135, 0.30);
+                text = mix(rgb(0xf0f0f3), mix(sc, Color32::WHITE, 0.86), tint * 0.30);
+                muted = mix(rgb(0x9a9aa4), mix(sc, rgb(0xc4c4ce), 0.72), tint * 0.32);
+                dim = mix(rgb(0x5e5e68), mix(sc, rgb(0x787884), 0.68), tint * 0.35);
+                let g0 = mix(bg, acc, 0.45);
+                let g2 = mix(acc, Color32::WHITE, 0.72);
+                (bg, bg2, panel, panel2, panel3, line, line2, acc, acc2, on(acc), [g0, acc, g2])
+            }
         };
         Pal {
             bg,
@@ -6381,9 +8205,9 @@ mod theme {
             panel3,
             line,
             line2,
-            text: rgb(0xededf0),
-            muted: rgb(0x9c9ca6),
-            dim: rgb(0x5f5f68),
+            text,
+            muted,
+            dim,
             accent,
             accent2,
             warn: rgb(0xef4444),
@@ -6394,7 +8218,80 @@ mod theme {
     }
 
     pub fn pal() -> Pal {
-        palette(ThemeId::ALL[THEME.load(Ordering::Relaxed) as usize % 4])
+        let id = current_theme();
+        let mut p = palette(id);
+        if id == ThemeId::Aurora {
+            static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let s = T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f32() * 0.35;
+            let k1 = s.sin() * 0.5 + 0.5;
+            let k2 = (s + 2.1).sin() * 0.5 + 0.5;
+            let teal = rgb(0x2dd4bf);
+            let sky = rgb(0x38bdf8);
+            let violet = rgb(0xa78bfa);
+            p.accent = if k1 < 0.5 { mix(teal, sky, k1 * 2.0) } else { mix(sky, violet, (k1 - 0.5) * 2.0) };
+            p.accent2 = if k2 < 0.5 { mix(violet, teal, k2 * 2.0) } else { mix(teal, sky, (k2 - 0.5) * 2.0) };
+        }
+        p
+    }
+
+    /// Subtle theme-specific signature atmosphere (Aurora northern-lights ribbon, Phosphor CRT scanlines,
+    /// Synthwave neon edge) — cheap GPU mesh, zero layout impact.
+    pub fn theme_ambient(p: &egui::Painter, full: Rect, t: f32) {
+        use egui::epaint::{Mesh, Vertex, WHITE_UV};
+        match current_theme() {
+            ThemeId::Aurora => {
+                let c = pal();
+                let h = 110.0f32.min(full.height() * 0.25);
+                let steps = 16usize;
+                let mut m = Mesh::default();
+                for i in 0..=steps {
+                    let u = i as f32 / steps as f32;
+                    let x = full.left() + full.width() * u;
+                    let wave = (u * 4.5 + t * 0.55).sin() * 0.5 + 0.5;
+                    let col = mix(c.accent, c.accent2, wave);
+                    let a = 0.09 + 0.06 * (u * 3.14159).sin();
+                    m.vertices.push(Vertex { pos: pos2(x, full.top()), uv: WHITE_UV, color: alpha(col, a) });
+                    m.vertices.push(Vertex { pos: pos2(x, full.top() + h * (0.7 + 0.3 * wave)), uv: WHITE_UV, color: Color32::TRANSPARENT });
+                    if i > 0 {
+                        let k = (i * 2) as u32;
+                        m.add_triangle(k - 2, k - 1, k);
+                        m.add_triangle(k - 1, k + 1, k);
+                    }
+                }
+                p.add(egui::Shape::mesh(m));
+            }
+            ThemeId::Synthwave => {
+                let mut m = Mesh::default();
+                let (c1, c2) = (alpha(rgb(0xff2e97), 0.10), alpha(rgb(0x22d3ee), 0.09));
+                let y1 = full.top() + 72.0;
+                m.vertices.push(Vertex { pos: full.left_top(), uv: WHITE_UV, color: c1 });
+                m.vertices.push(Vertex { pos: full.right_top(), uv: WHITE_UV, color: c2 });
+                m.vertices.push(Vertex { pos: pos2(full.right(), y1), uv: WHITE_UV, color: Color32::TRANSPARENT });
+                m.vertices.push(Vertex { pos: pos2(full.left(), y1), uv: WHITE_UV, color: Color32::TRANSPARENT });
+                m.add_triangle(0, 1, 2);
+                m.add_triangle(0, 2, 3);
+                p.add(egui::Shape::mesh(m));
+            }
+            ThemeId::Phosphor => {
+                // crisp subtle CRT scanlines drawn as one batched mesh
+                let step = 4.0;
+                let col = alpha(rgb(0x39ff14), 0.025);
+                let mut m = Mesh::default();
+                let mut y = full.top();
+                while y < full.bottom() {
+                    let i = m.vertices.len() as u32;
+                    m.vertices.push(Vertex { pos: pos2(full.left(), y), uv: WHITE_UV, color: col });
+                    m.vertices.push(Vertex { pos: pos2(full.right(), y), uv: WHITE_UV, color: col });
+                    m.vertices.push(Vertex { pos: pos2(full.right(), y + 1.0), uv: WHITE_UV, color: col });
+                    m.vertices.push(Vertex { pos: pos2(full.left(), y + 1.0), uv: WHITE_UV, color: col });
+                    m.add_triangle(i, i + 1, i + 2);
+                    m.add_triangle(i, i + 2, i + 3);
+                    y += step;
+                }
+                p.add(egui::Shape::mesh(m));
+            }
+            _ => {}
+        }
     }
 
     pub fn alpha(c: Color32, a: f32) -> Color32 {
@@ -6525,6 +8422,7 @@ mod theme {
         style.spacing.button_padding = vec2(12.0, 6.0);
         style.spacing.scroll.bar_width = 5.0;
         style.spacing.scroll.floating = true;
+        style.animation_time = 0.14;
         style.interaction.selectable_labels = false;
         ctx.set_global_style(style);
     }
@@ -6605,22 +8503,30 @@ mod theme {
         Save,
         Trash,
         More,
+        Heart,
+        Eye,
+        Trophy,
+        Clock,
+        User,
+        Play,
+        Pause,
     }
 
     impl Icon {
-        pub const ALL: [Icon; 40] = [
+        pub const ALL: [Icon; 47] = [
             Icon::Live, Icon::Library, Icon::Editor, Icon::Settings, Icon::Clip, Icon::Cpu, Icon::Memory, Icon::Wave,
             Icon::Stream, Icon::Gamepad, Icon::Audio, Icon::Key, Icon::Folder, Icon::Palette, Icon::Chip, Icon::Arrow,
             Icon::Search, Icon::Calendar, Icon::Power, Icon::Plus, Icon::Check, Icon::Sidebar, Icon::Chevron, Icon::Cursor,
             Icon::Camera, Icon::Pen, Icon::Highlighter, Icon::LineTool, Icon::RectTool, Icon::EllipseTool, Icon::TextTool,
             Icon::Pixelate, Icon::Crop, Icon::Eraser, Icon::Undo, Icon::Redo, Icon::Copy, Icon::Save, Icon::Trash, Icon::More,
+            Icon::Heart, Icon::Eye, Icon::Trophy, Icon::Clock, Icon::User, Icon::Play, Icon::Pause,
         ];
     }
 
     /// Which icons the installed icon font really has (bit per `Icon::ALL` index), checked at startup.
     static ICON_GLYPHS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-    /// Segoe Fluent Icons / MDL2 code point for an icon (None = keep the pixel-art one).
+    /// Segoe Fluent Icons / MDL2 code point for an icon (None = keep the pixel-art / custom vector one).
     fn icon_glyph(i: Icon) -> Option<char> {
         let cp = match i {
             Icon::Live => 0xE80F,
@@ -6661,6 +8567,13 @@ mod theme {
             Icon::Save => 0xE74E,
             Icon::Trash => 0xE74D,
             Icon::More => 0xE712,
+            Icon::Heart => return None, // drawn with our smooth vector heart
+            Icon::Eye => 0xE7B3,
+            Icon::Trophy => 0xE734,
+            Icon::Clock => 0xE823,
+            Icon::User => 0xE77B,
+            Icon::Play => 0xE768,
+            Icon::Pause => 0xE769,
         };
         char::from_u32(cp)
     }
@@ -6705,12 +8618,91 @@ mod theme {
             Icon::Save => ["#######.", "#.###.##", "#.###..#", "#......#", "#.####.#", "#.####.#", "########", "........"],
             Icon::Trash => ["..####..", "########", ".#....#.", ".#.##.#.", ".#.##.#.", ".#.##.#.", ".######.", "........"],
             Icon::More => ["........", "........", "........", "##.##.##", "##.##.##", "........", "........", "........"],
+            Icon::Heart => ["........", ".##..##.", "########", "########", ".######.", "..####..", "...##...", "........"],
+            Icon::Eye => ["........", "..####..", ".#.##.#.", "#.#..#.#", ".#.##.#.", "..####..", "........", "........"],
+            Icon::Trophy => ["########", "#.####.#", "#.####.#", "..####..", "...##...", "...##...", "..####..", "........"],
+            Icon::Clock => ["..####..", ".#....#.", "#..#...#", "#..###.#", "#......#", ".#....#.", "..####..", "........"],
+            Icon::User => ["...##...", "..####..", "..####..", "...##...", ".######.", "########", "#......#", "........"],
+            Icon::Play => [".#......", ".##.....", ".####...", ".######.", ".####...", ".##.....", ".#......", "........"],
+            Icon::Pause => [".##..##.", ".##..##.", ".##..##.", ".##..##.", ".##..##.", ".##..##.", ".##..##.", "........"],
         }
     }
 
-    /// Draw an icon centered at `c`. `k` = 1.0 gives a 16 pt icon. Uses Windows' icon font; the
-    /// pixel-art version only when the font lacks that icon.
+    /// Clean, modern Lucide-style vector heart centred at `c` (`size` points wide).
+    /// Built from four cubic Bézier arcs with rounded upper lobes and a soft tapered tip — no pointy
+    /// parametric spikes or odd font emoji.
+    pub fn heart(p: &egui::Painter, c: Pos2, size: f32, col: Color32, filled: bool) {
+        let rx = size * 0.50;
+        let ry = size * 0.48;
+        let cubic = |p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), p3: (f32, f32), n: usize, out: &mut Vec<Pos2>| {
+            for i in 0..n {
+                let t = i as f32 / n as f32;
+                let u = 1.0 - t;
+                let (u2, u3) = (u * u, u * u * u);
+                let (t2, t3) = (t * t, t * t * t);
+                let x = u3 * p0.0 + 3.0 * u2 * t * p1.0 + 3.0 * u * t2 * p2.0 + t3 * p3.0;
+                let y = u3 * p0.1 + 3.0 * u2 * t * p1.1 + 3.0 * u * t2 * p2.1 + t3 * p3.1;
+                out.push(pos2(c.x + x * rx, c.y + y * ry));
+            }
+        };
+        let mut pts = Vec::with_capacity(48);
+        // smooth classic icon proportions: cleft -> left lobe -> soft bottom tip -> right lobe -> cleft
+        cubic((0.0, -0.44), (-0.24, -0.92), (-0.96, -0.88), (-0.98, -0.26), 12, &mut pts);
+        cubic((-0.98, -0.26), (-1.00, 0.24), (-0.42, 0.58), (0.0, 0.90), 12, &mut pts);
+        cubic((0.0, 0.90), (0.42, 0.58), (1.00, 0.24), (0.98, -0.26), 12, &mut pts);
+        cubic((0.98, -0.26), (0.96, -0.88), (0.24, -0.92), (0.0, -0.44), 12, &mut pts);
+        if filled {
+            let mut m = egui::Mesh::default();
+            m.colored_vertex(pos2(c.x, c.y + 0.06 * ry), col);
+            for q in &pts {
+                m.colored_vertex(*q, col);
+            }
+            let n = pts.len() as u32;
+            for i in 0..n {
+                m.add_triangle(0, 1 + i, 1 + (i + 1) % n);
+            }
+            p.add(egui::Shape::mesh(m));
+            // subtle soft highlight on the upper-left lobe at larger sizes for depth
+            if size >= 16.0 {
+                p.circle_filled(pos2(c.x - rx * 0.42, c.y - ry * 0.36), size * 0.08, alpha(Color32::WHITE, 0.22));
+            }
+        } else {
+            let sw = (size * 0.125).clamp(1.3, 2.2);
+            // draw as connected smooth segments with tiny joint circles so cleft & tip never produce miter spikes
+            for i in 0..pts.len() {
+                p.line_segment([pts[i], pts[(i + 1) % pts.len()]], Stroke::new(sw, col));
+            }
+            p.circle_filled(pts[0], sw * 0.45, col);
+            p.circle_filled(pts[pts.len() / 2], sw * 0.45, col);
+        }
+    }
+
+    /// "<pre> ♥ <likes><post>" on one line with a drawn heart; returns the width used.
+    pub fn text_with_heart(p: &egui::Painter, left_center: Pos2, pre: &str, likes: impl std::fmt::Display, post: &str, font: FontId, col: Color32, liked: bool) -> f32 {
+        let fs = font.size;
+        let mut x = left_center.x;
+        if !pre.is_empty() {
+            let g = p.layout_no_wrap(pre.to_string(), font.clone(), col);
+            let w = g.size().x;
+            p.galley(pos2(x, left_center.y - g.size().y / 2.0), g, col);
+            x += w;
+        }
+        let hs = (fs * 0.92).max(11.0);
+        let heart_col = if liked { Color32::from_rgb(0xf4, 0x3f, 0x5e) } else { col };
+        heart(p, pos2(x + hs / 2.0 + 1.0, left_center.y + 0.5), hs, heart_col, liked);
+        x += hs + 5.0;
+        let g = p.layout_no_wrap(format!("{likes}{post}"), font, col);
+        let w = g.size().x;
+        p.galley(pos2(x, left_center.y - g.size().y / 2.0), g, col);
+        x + w - left_center.x
+    }
+
     pub fn draw_icon(p: &egui::Painter, icon: Icon, c: Pos2, col: Color32, k: f32) {
+        if icon == Icon::Heart {
+            let size = (14.0 + (k - 0.6) * 11.0).round().clamp(11.0, 28.0);
+            heart(p, c, size, col, false);
+            return;
+        }
         let idx = Icon::ALL.iter().position(|x| *x == icon).unwrap_or(0);
         if ICON_GLYPHS.load(Ordering::Relaxed) & (1 << idx) != 0 {
             if let Some(ch) = icon_glyph(icon) {
@@ -6806,6 +8798,17 @@ mod theme {
         p.circle_filled(c, r, color);
     }
 
+    /// Three tiny animated activity bars (unique live gaming indicator).
+    pub fn live_bars(p: &egui::Painter, left_center: Pos2, col: Color32, t: f32) {
+        for (i, (freq, phase)) in [(4.2f32, 0.0f32), (5.5, 1.9), (3.8, 3.6)].iter().enumerate() {
+            let v = (t * freq + phase).sin() * 0.5 + 0.5;
+            let h = 4.0 + v * 7.5;
+            let x = left_center.x + i as f32 * 4.0;
+            let r = Rect::from_min_max(pos2(x, left_center.y + 5.5 - h), pos2(x + 2.4, left_center.y + 5.5));
+            p.rect_filled(r, CornerRadius::same(1), col);
+        }
+    }
+
     /// Tiny pixel "chip" like the reference's +12.20% badges: tinted background, pixel text.
     pub fn pixel_chip(p: &egui::Painter, left_center: Pos2, text: &str, color: Color32) -> Rect {
         let cell = pixel_cell(p.ctx(), 2.0);
@@ -6830,11 +8833,19 @@ mod theme {
     }
 
     pub fn chip_at(p: &egui::Painter, anchor: Pos2, text: &str, fg: Color32, bg: Color32) -> Rect {
-        let cell = pixel_cell(p.ctx(), 2.0);
-        let _ = cell;
         let g = p.layout_no_wrap(text.to_string(), semibold(11.5), fg);
         let size = g.size() + vec2(14.0, 6.0);
         let rect = Rect::from_min_size(anchor - size, size);
+        p.rect_filled(rect, CornerRadius::same(((size.y / 2.0) as u8).max(4)), bg);
+        p.galley(rect.min + vec2(7.0, 3.0), g, fg);
+        rect
+    }
+
+    /// Pill anchored by its top-left corner (for badges placed in the top-left of thumbnails).
+    pub fn chip_top_left(p: &egui::Painter, top_left: Pos2, text: &str, fg: Color32, bg: Color32) -> Rect {
+        let g = p.layout_no_wrap(text.to_string(), semibold(11.5), fg);
+        let size = g.size() + vec2(14.0, 6.0);
+        let rect = Rect::from_min_size(top_left, size);
         p.rect_filled(rect, CornerRadius::same(((size.y / 2.0) as u8).max(4)), bg);
         p.galley(rect.min + vec2(7.0, 3.0), g, fg);
         rect
@@ -7232,6 +9243,7 @@ mod ui {
     enum Page {
         Live,
         Library,
+        Social,
         Editor,
         Settings,
     }
@@ -7240,6 +9252,7 @@ mod ui {
     enum Which {
         Clip,
         Shot,
+        Rec,
     }
 
     struct Hist {
@@ -7285,9 +9298,16 @@ mod ui {
         editor: Option<Editor>,
         editor_err: Option<String>,
         quitting: bool,
+        /// frames since quitting started (the window is hidden first, then closed)
+        quit_frames: u32,
         styled_window: u32,
         hide_frames: u32,
         theme: ThemeId,
+        custom_theme: crate::settings::CustomTheme,
+        color_wheel: Option<egui::TextureHandle>,
+        custom_target: u8,
+        custom_hex: String,
+        icon_refresh_at: Option<Instant>,
         levels: Vec<f32>,
         last_frame: Instant,
         menu: Option<TrayMenu>,
@@ -7296,13 +9316,35 @@ mod ui {
         snip: crate::snip::SnipUi,
         /// main window was hidden when a snip started: parked off-screen meanwhile (outer rect, in points)
         parked: Option<Rect>,
+        reveal_t0: Option<Instant>,
+        /// where to put the main window back once it's hidden after a snip
+        move_back: Option<Pos2>,
+        /// frames left to keep the parked main window marked as a tool window (the window framework
+        /// rewrites its style right after showing it)
+        park_tool: u8,
+        snip_seen_pending: Option<()>,
         /// the snip was started from Ferrocap's own button: show the window again afterwards
         snip_restore: bool,
+        snip_restore_at: Option<Instant>,
+        /// library category the video preview was opened in
+        viewer_cat: Option<String>,
+        social: crate::social::SocialUi,
+        viewer_tab: Option<library::Kind>,
+        /// the main window as Windows sees it, read once per frame
+        win_visible: bool,
+        /// start of the last frame, for the frame-rate cap
+        frame_start: Instant,
+        /// being shown: drawing off-screen first (target position, frames drawn), then moved into place
+        reveal: Option<(Pos2, u32)>,
+        /// show the window once the first frame can be drawn (normal launch, not --tray)
+        reveal_on_start: bool,
         icons: std::collections::HashMap<String, Option<egui::TextureHandle>>,
         /// halftone (dot-matrix) versions of clip thumbnails, by thumb path + size + color
         halftones: std::collections::HashMap<String, Option<egui::TextureHandle>>,
         /// Overview: the clip shown in the big picture (None = newest) and the list filter
         live_sel: Option<std::path::PathBuf>,
+        /// hero picture as a brightness grid (thumb path, cols, rows, values 0..1), drawn live as dots
+        hero_grid: Option<(std::path::PathBuf, usize, usize, Vec<f32>)>,
         live_filter: u8,
         /// Library sort: 0 newest, 1 oldest, 2 largest
         lib_sort: u8,
@@ -7311,15 +9353,30 @@ mod ui {
         settings_query: String,
         search: String,
         side_collapsed: bool,
+        /// smooth fade-out before hiding to tray when the user presses close
+        hiding_at: Option<Instant>,
+        /// smooth fade-in when revealing the main window from tray
+        reveal_fade: Option<Instant>,
+        /// track focus transitions for zero-latency Alt+Tab redraws
+        was_focused: bool,
     }
 
     /// Full-window player for clips (and viewer for screenshots).
     struct Viewer {
+        /// a clip from Ferrocap Social (played from its link) instead of a file
+        remote: Option<crate::social::Clip>,
+        /// the online clip is being opened (reading it over the network takes a moment)
+        remote_probe: Option<std::sync::Arc<std::sync::Mutex<Option<Option<crate::editor::Probe>>>>>,
+        /// start playing on the first frame drawn (once the player knows its on-screen size)
+        autoplay: bool,
+        /// the clip's thumbnail, shown until the first frame is decoded
+        thumb: Option<std::path::PathBuf>,
         path: std::path::PathBuf,
         shot: bool,
         player: Option<crate::editor::Player>,
         dur: f64,
         opened: Instant,
+        closing: Option<Instant>,
         scrubbing: bool,
         err: Option<String>,
         game: Option<String>,
@@ -7334,13 +9391,15 @@ mod ui {
     impl FerrocapApp {
         pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
             let s = core().settings();
+            set_custom(s.custom_theme);
             set_theme(s.theme);
             install_fonts(&cc.egui_ctx);
             apply_visuals(&cc.egui_ctx);
             egui_extras::install_image_loaders(&cc.egui_ctx);
-            let img = image::load_from_memory(include_bytes!("../assets/logo.png")).expect("logo").to_rgba8();
-            let size = [img.width() as usize, img.height() as usize];
-            let logo = cc.egui_ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()), egui::TextureOptions::LINEAR);
+            sys::gpu_priority_self();
+            sys::style_own_window();
+            let (raw, lw, lh) = crate::theme::logo_rgba(128, false);
+            let logo = cc.egui_ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([lw as usize, lh as usize], &raw), egui::TextureOptions::LINEAR);
             let page = match std::env::args().find_map(|a| a.strip_prefix("--page=").map(str::to_owned)).as_deref() {
                 Some("settings") => Page::Settings,
                 Some("library") => Page::Library,
@@ -7362,9 +9421,15 @@ mod ui {
                 editor: None,
                 editor_err: None,
                 quitting: false,
+                quit_frames: 0,
                 styled_window: 0,
                 hide_frames: if crate::START_HIDDEN.load(Ordering::SeqCst) { 3 } else { 0 },
                 theme: s.theme,
+                custom_theme: s.custom_theme,
+                color_wheel: None,
+                custom_target: 0,
+                custom_hex: format!("#{:02X}{:02X}{:02X}", s.custom_theme.accent[0], s.custom_theme.accent[1], s.custom_theme.accent[2]),
+                icon_refresh_at: None,
                 levels: vec![],
                 last_frame: Instant::now(),
                 menu: None,
@@ -7372,16 +9437,32 @@ mod ui {
                 view_req: None,
                 snip: crate::snip::SnipUi::new(),
                 parked: None,
+                reveal_t0: None,
+                move_back: None,
+                park_tool: 0,
+                snip_seen_pending: None,
                 snip_restore: false,
+                snip_restore_at: None,
+                viewer_cat: None,
+                social: crate::social::SocialUi::default(),
+                viewer_tab: None,
+                win_visible: true,
+                frame_start: Instant::now(),
+                reveal: None,
+                reveal_on_start: !crate::START_HIDDEN.load(Ordering::SeqCst),
                 icons: std::collections::HashMap::new(),
                 halftones: std::collections::HashMap::new(),
                 live_sel: None,
+                hero_grid: None,
                 live_filter: 0,
                 lib_sort: 0,
                 settings_section: "Capture",
                 settings_query: String::new(),
                 search: String::new(),
                 side_collapsed: false,
+                hiding_at: None,
+                reveal_fade: Some(Instant::now()),
+                was_focused: true,
             };
             if let Some(path) = std::env::args().find_map(|a| a.strip_prefix("--play=").map(std::path::PathBuf::from)) {
                 me.view_req = Some(path);
@@ -7425,20 +9506,50 @@ mod ui {
             }
             let shot = path.extension().map(|e| e.eq_ignore_ascii_case("png") || e.eq_ignore_ascii_case("jpg")).unwrap_or(false);
             let item = self.library.clips.iter().find(|i| i.path == path).cloned();
-            let game = item.and_then(|i| self.library.meta(&i)).and_then(|m| m.game);
-            let mut v = Viewer { path: path.to_path_buf(), shot, player: None, dur: 0.0, opened: Instant::now(), scrubbing: false, err: None, game };
+            let meta = item.and_then(|i| self.library.meta(&i));
+            let game = meta.as_ref().and_then(|m| m.game.clone());
+            let thumb = meta.and_then(|m| m.thumb);
+            let mut v = Viewer { remote: None, remote_probe: None, autoplay: false, thumb, path: path.to_path_buf(), shot, player: None, dur: 0.0, opened: Instant::now(), closing: None, scrubbing: false, err: None, game };
             if !shot {
-                match crate::editor::probe(path) {
-                    Some(pr) => {
-                        let mut pl = crate::editor::Player::new(path, &pr);
-                        pl.play();
-                        v.dur = pr.duration;
-                        v.player = Some(pl);
-                    }
-                    None => v.err = Some("Couldn't read this video".into()),
-                }
+                // read the file in the background: the window stays responsive and shows the thumbnail meanwhile
+                let job: std::sync::Arc<std::sync::Mutex<Option<Option<crate::editor::Probe>>>> = Default::default();
+                let (j2, p2) = (job.clone(), path.to_path_buf());
+                std::thread::spawn(move || {
+                    let pr = crate::editor::probe(&p2);
+                    *j2.lock().unwrap() = Some(pr);
+                    crate::app::core().repaint();
+                });
+                v.remote_probe = Some(job);
             }
             self.viewer = Some(v);
+        }
+
+        /// Open a Ferrocap Social clip in the viewer (its link is read in the background).
+        fn open_remote(&mut self, c: crate::social::Clip) {
+            self.close_viewer();
+            let job: std::sync::Arc<std::sync::Mutex<Option<Option<crate::editor::Probe>>>> = Default::default();
+            let (j2, url) = (job.clone(), c.url.clone());
+            std::thread::spawn(move || {
+                let pr = crate::editor::probe(std::path::Path::new(&url));
+                *j2.lock().unwrap() = Some(pr);
+                crate::app::core().repaint();
+            });
+            let game = Some(c.game.clone());
+            self.viewer = Some(Viewer {
+                path: std::path::PathBuf::from(&c.url),
+                remote: Some(c),
+                remote_probe: Some(job),
+                autoplay: false,
+                thumb: None,
+                shot: false,
+                player: None,
+                dur: 0.0,
+                opened: Instant::now(),
+                closing: None,
+                scrubbing: false,
+                err: None,
+                game,
+            });
         }
 
         fn close_viewer(&mut self) {
@@ -7449,43 +9560,138 @@ mod ui {
             }
         }
 
+        fn start_close_viewer(&mut self) {
+            if let Some(v) = self.viewer.as_mut() {
+                if v.closing.is_none() {
+                    if let Some(p) = v.player.as_mut() {
+                        p.pause();
+                    }
+                    v.closing = Some(Instant::now());
+                }
+            }
+        }
+
         fn viewer_ui(&mut self, ui: &mut Ui, area: Rect) {
             let p = pal();
             let ctx = ui.ctx().clone();
             let Some(v) = self.viewer.as_mut() else { return };
-            let fade = (v.opened.elapsed().as_secs_f32() / 0.2).min(1.0);
-            let ease = 1.0 - (1.0 - fade).powi(3);
-            if fade < 1.0 {
+            if let Some(job) = v.remote_probe.clone() {
+                if let Some(pr) = job.lock().unwrap().take() {
+                    v.remote_probe = None;
+                    match pr {
+                        Some(pr) => {
+                            // started below, once its on-screen size is known (starting at a default size
+                            // and restarting at the real one decoded the start twice)
+                            v.dur = pr.duration;
+                            v.player = Some(crate::editor::Player::new(&v.path, &pr));
+                            v.autoplay = true;
+                        }
+                        None => v.err = Some(if v.remote.is_some() { "Couldn't load this clip".into() } else { "Couldn't read this video".into() }),
+                    }
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+            }
+            let (fade, closing_done) = match v.closing {
+                Some(t0) => {
+                    let f = (1.0 - t0.elapsed().as_secs_f32() / 0.16).clamp(0.0, 1.0);
+                    (f, f <= 0.0)
+                }
+                None => ((v.opened.elapsed().as_secs_f32() / 0.22).min(1.0), false),
+            };
+            if closing_done {
+                self.close_viewer();
+                return;
+            }
+            let ease = if v.closing.is_some() { fade * fade } else { 1.0 - (1.0 - fade).powi(3) };
+            if fade < 1.0 || v.closing.is_some() {
                 ctx.request_repaint();
             }
             let pt = ui.painter().clone();
             // dim everything behind; clicking outside closes
             let bg = ui.interact(area, ui.scope_id().with("viewer-bg"), Sense::click());
             pt.rect_filled(area, CornerRadius::ZERO, alpha(Color32::from_rgb(4, 4, 4), 0.78 * ease));
-            let card_r = area.shrink2(vec2(36.0, 30.0)).translate(vec2(0.0, (1.0 - ease) * 16.0));
+            let card_r = area.shrink2(vec2(36.0 + (1.0 - ease) * 10.0, 30.0 + (1.0 - ease) * 8.0)).translate(vec2(0.0, (1.0 - ease) * 18.0));
             pt.rect_filled(card_r, CornerRadius::same(16), alpha(p.panel, ease));
             pt.rect_stroke(card_r, CornerRadius::same(16), Stroke::new(1.0, alpha(p.line2, ease)), StrokeKind::Inside);
+            if v.closing.is_some() {
+                ui.set_opacity(ease);
+            }
 
             // header
             let (kind, when) = split_name(&v.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
-            let title = if v.shot { "Screenshot".to_string() } else { v.game.clone().unwrap_or(kind.clone()) };
+            let (title, when) = match &v.remote {
+                Some(c) => (if c.title.is_empty() { "Untitled clip".to_string() } else { c.title.clone() }, format!("{} · {} · ", c.user.display_name, c.game)),
+                None => (if v.shot { "Screenshot".to_string() } else { v.game.clone().unwrap_or(kind.clone()) }, when),
+            };
             pt.text(card_r.min + vec2(22.0, 30.0), Align2::LEFT_CENTER, &title, semibold(17.0), p.text);
             let tw = pt.layout_no_wrap(title.clone(), semibold(17.0), p.text).size().x;
-            pt.text(card_r.min + vec2(34.0 + tw, 31.0), Align2::LEFT_CENTER, when, body(13.0), p.muted);
+            match &v.remote {
+                Some(c) => {
+                    text_with_heart(&pt, card_r.min + vec2(34.0 + tw, 31.0), &when, c.likes, "", body(13.0), p.muted, c.liked);
+                }
+                None => {
+                    pt.text(card_r.min + vec2(34.0 + tw, 31.0), Align2::LEFT_CENTER, when, body(13.0), p.muted);
+                }
+            }
             let mut close = false;
             let mut edit = false;
-            let hb = Rect::from_min_max(pos2(card_r.right() - 420.0, card_r.top() + 12.0), pos2(card_r.right() - 16.0, card_r.top() + 48.0));
+            let hb = Rect::from_min_max(pos2(card_r.right() - 560.0, card_r.top() + 12.0), pos2(card_r.right() - 16.0, card_r.top() + 48.0));
+            let mut post_local = false;
+            let mut remote_deleted = false;
             ui.scope_builder(UiBuilder::new().max_rect(hb).layout(Layout::right_to_left(Align::Center)), |ui| {
                 if button(ui, "Close  Esc").clicked() {
                     close = true;
                 }
+                if let Some(c) = v.remote.as_mut() {
+                    if c.can_delete && button(ui, "Delete").clicked() {
+                        match crate::social::delete_clip(&c.id) {
+                            Ok(()) => {
+                                crate::app::core().toast(ToastKind::Shot, "Clip deleted", c.title.clone(), None);
+                                remote_deleted = true;
+                            }
+                            Err(e) => crate::app::core().toast(ToastKind::Error, "Couldn't delete", e, None),
+                        }
+                    }
+                    if button(ui, "Open on web").clicked() {
+                        sys::open_path(std::path::Path::new(&c.page));
+                    }
+                    if button(ui, "Copy link").clicked() {
+                        ui.ctx().copy_text(c.page.clone());
+                        crate::app::core().toast(ToastKind::Clip, "Link copied", c.page.clone(), None);
+                    }
+                    let lr = button(ui, &format!("      {}", c.likes));
+                    heart(ui.painter(), pos2(lr.rect.left() + 17.0, lr.rect.center().y), 14.0, if c.liked { p.accent } else { p.text }, c.liked);
+                    if lr.on_hover_text(if c.liked { "Unlike" } else { "Like" }).clicked() {
+                        match crate::social::like(&c.id) {
+                            Ok((liked, n)) => {
+                                c.liked = liked;
+                                c.likes = n;
+                            }
+                            Err(e) => crate::app::core().toast(ToastKind::Error, "Couldn't like", e, None),
+                        }
+                    }
+                    return;
+                }
                 if button(ui, "Show in folder").clicked() {
                     sys::reveal(&v.path);
+                }
+                if button(ui, "Send to Discord").clicked() {
+                    crate::share::send_to_discord(v.path.clone(), v.game.clone());
+                }
+                if !v.shot && button(ui, "Post to Social").clicked() {
+                    post_local = true;
                 }
                 if cta(ui, "Edit").clicked() {
                     edit = true;
                 }
             });
+            if post_local {
+                self.social.post = Some(crate::social::PostDialog::new(v.path.clone(), v.game.clone()));
+            }
+            if remote_deleted {
+                close = true;
+            }
 
             let media = Rect::from_min_max(pos2(card_r.left() + 18.0, card_r.top() + 60.0), pos2(card_r.right() - 18.0, card_r.bottom() - if v.shot { 18.0 } else { 74.0 }));
             pt.rect_filled(media, CornerRadius::same(10), Color32::BLACK);
@@ -7504,7 +9710,20 @@ mod ui {
                 ui.put(media, img);
             } else if let Some(err) = &v.err {
                 pt.text(media.center(), Align2::CENTER_CENTER, err, body(14.0), p.muted);
+            } else if v.player.is_none() && v.remote_probe.is_some() {
+                if let Some(t) = &v.thumb {
+                    let uri = format!("file:///{}", t.display().to_string().replace('\\', "/"));
+                    ui.put(media, egui::Image::new(uri).fit_to_exact_size(media.size()).maintain_aspect_ratio(true));
+                } else {
+                    pt.text(media.center(), Align2::CENTER_CENTER, "Loading clip…", body(14.0), p.muted);
+                }
             } else if let Some(pl) = v.player.as_mut() {
+                if v.autoplay {
+                    v.autoplay = false;
+                    let vr = fit(pl.aspect());
+                    pl.fit_to(vr.width() * ctx.pixels_per_point());
+                    pl.play();
+                }
                 pl.tick(&ctx, &[(0.0, v.dur)]);
                 let vr = fit(pl.aspect());
                 if !v.scrubbing {
@@ -7512,6 +9731,9 @@ mod ui {
                 }
                 if let Some(t) = &pl.tex {
                     pt.image(t.id(), vr, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+                } else if let Some(t) = &v.thumb {
+                    let uri = format!("file:///{}", t.display().to_string().replace('\\', "/"));
+                    egui::Image::new(uri).paint_at(ui, vr);
                 } else {
                     pt.text(vr.center(), Align2::CENTER_CENTER, "loading…", body(13.0), p.dim);
                 }
@@ -7599,12 +9821,14 @@ mod ui {
                 self.close_viewer();
                 self.open_editor(&path);
             } else if close {
-                self.close_viewer();
+                self.start_close_viewer();
             }
         }
 
         fn go(&mut self, page: Page) {
             if self.page != page {
+                // leaving the page closes the video preview
+                self.close_viewer();
                 if self.page == Page::Editor {
                     if let Some(e) = self.editor.as_mut() {
                         e.stop();
@@ -7635,62 +9859,253 @@ mod ui {
             pal().bg.to_normalized_gamma_f32()
         }
 
-        fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+            crate::prof::add("dt", ctx.input(|i| i.unstable_dt) as f64 * 1000.0);
+            if crate::snip::has_pending() && self.snip_seen_pending.is_none() {
+                crate::snip::snip_event("app sees it");
+                self.snip_seen_pending = Some(());
+            } else if !crate::snip::has_pending() {
+                self.snip_seen_pending = None;
+            }
+            if ctx.input(|i| i.unstable_dt) > 0.06 { crate::prof::add("slow_frame", ctx.input(|i| i.unstable_dt) as f64 * 1000.0); }
+            self.win_visible = sys::main_window_visible();
+            // Native-refresh-rate frame pacing: silky smooth at up to 165 Hz while Ferrocap is focused,
+            // light 30 fps while unfocused on desktop, and zero-latency wake on Alt+Tab focus regain.
+            {
+                let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+                let regained = focused && !self.was_focused;
+                self.was_focused = focused;
+                if regained {
+                    ctx.request_repaint();
+                } else {
+                    let shown = self.win_visible && !ctx.input(|i| i.viewport().minimized).unwrap_or(false);
+                    let busy = crate::snip::has_pending() || self.snip.active() || self.menu.is_some();
+                    let native_us = (1_000_000u64 / sys::primary_hz().max(60) as u64).max(5_800);
+                    let cap = Duration::from_micros(if self.snip.overlay_open() {
+                        4_160 // snip crosshair follows the mouse at up to 240 fps
+                    } else if focused || busy || !shown {
+                        native_us
+                    } else {
+                        33_300
+                    });
+                    let el = self.frame_start.elapsed();
+                    if el < cap {
+                        let rem = cap - el;
+                        // Sleep up to 1.5 ms before deadline, then brief spin for jitter-free pacing
+                        if rem > Duration::from_micros(1_800) {
+                            std::thread::sleep(rem - Duration::from_micros(1_500));
+                        }
+                        while self.frame_start.elapsed() < cap {
+                            std::hint::spin_loop();
+                        }
+                    }
+                }
+            }
+            self.frame_start = Instant::now();
+            crate::prof::time("logic", || self.logic_inner(ctx, frame));
+            crate::prof::flush();
+        }
+
+        fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+            crate::prof::time("ui", || self.ui_inner(ui, frame));
+        }
+    }
+
+    impl FerrocapApp {
+        /// Show the main window without a blank (white) first frame: darken its class brush, put it
+        /// off-screen, let it draw three frames, then move it to `target`.
+        fn start_reveal(&mut self, ctx: &egui::Context, target: Pos2) {
+            sys::style_own_window();
+            self.reveal = Some((target, 0));
+            self.reveal_t0 = Some(Instant::now());
+            // drawn off-screen first, then moved into place (not cloaked: Windows sends a cloaked window no
+            // redraws, and everything in Ferrocap is drawn through this window)
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(-32000.0, -32000.0)));
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            // ask for focus while showing (Windows only lets a just-shown window take the foreground)
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            ctx.request_repaint();
+        }
+
+        fn logic_inner(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+            if std::mem::take(&mut self.reveal_on_start) {
+                let r = ctx.input(|i| i.viewport().outer_rect).unwrap_or(Rect::from_min_size(pos2(-32000.0, -32000.0), vec2(1360.0, 860.0)));
+                let target = if r.min.x < -10000.0 || r.min.y < -10000.0 {
+                    let mon = ctx.input(|i| i.viewport().monitor_size).unwrap_or_else(|| {
+                        let m = sys::monitors()[0];
+                        let ppp = ctx.pixels_per_point().max(0.5);
+                        vec2(m.w as f32 / ppp, m.h as f32 / ppp)
+                    });
+                    let sz = if r.width() > 400.0 && r.height() > 300.0 { r.size() } else { vec2(1360.0, 860.0) };
+                    pos2(((mon.x - sz.x) * 0.5).max(0.0), ((mon.y - sz.y) * 0.5).max(0.0))
+                } else {
+                    r.min
+                };
+                self.start_reveal(ctx, target);
+            }
+            if let Some((target, n)) = self.reveal {
+                // normally three drawn frames; never leave the window stuck off-screen if those don't come
+                let late = self.reveal_t0.is_some_and(|t| t.elapsed() > Duration::from_millis(500));
+                if n >= 3 || late {
+                    self.reveal = None;
+                    if let Some(t0) = self.reveal_t0.take() {
+                        crate::prof::add("reveal_ms", t0.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    self.reveal_fade = Some(Instant::now());
+                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(target));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                ctx.request_repaint();
+            }
             if let Some((x, y)) = self.core.tray_menu.lock().unwrap().take() {
                 let ppp = ctx.pixels_per_point().max(0.5);
                 self.menu = Some(TrayMenu { pos: pos2(x / ppp, y / ppp), opened: Instant::now(), seen_focus: false });
             }
             // Snip windows can only be created while the main window is "visible". If Ferrocap is in the
             // tray, park the main window off-screen for the duration instead.
-            let hidden = !sys::main_window_visible();
+            // minimized counts as hidden: extra windows can't be drawn while the main window is minimized
+            let hidden = !self.win_visible || ctx.input(|i| i.viewport().minimized).unwrap_or(false);
             // (the tray menu needs this too: drawing it from a hidden main window crashed Ferrocap)
             let want_park = crate::snip::has_pending() || self.menu.is_some();
+            // the main window was hidden off-screen after a snip: now move it back to its spot (still hidden)
+            if let Some(p) = self.move_back {
+                if self.parked.is_some() {
+                    self.move_back = None; // parked again meanwhile: it stays off-screen
+                } else if !self.win_visible {
+                    self.move_back = None;
+                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(p));
+                } else {
+                    ctx.request_repaint();
+                }
+            }
+            // We think the main window is parked, but it's hidden: the park got undone (a snip right as the
+            // previous one was closing). Forget it, so it's parked again now; otherwise the snip waited
+            // forever for a visible window and Win+Shift+S seemed to do nothing.
+            if self.parked.is_some() && !self.win_visible && self.reveal.is_none() {
+                crate::snip::snip_event("park lost, redo");
+                self.parked = None;
+                }
             if want_park && hidden && self.parked.is_none() {
                 let r = ctx.input(|i| i.viewport().outer_rect).unwrap_or(Rect::from_min_size(pos2(100.0, 100.0), vec2(1360.0, 860.0)));
+                crate::snip::snip_event("park");
                 self.parked = Some(r);
+                // only hosting the snip editor / tray menu: no taskbar button (it showed as a second, blank
+                // "Ferrocap" window next to the snip editor). Removed once it's shown, below.
+                self.park_tool = 3;
                 ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(-32000.0, -32000.0)));
                 ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
             }
-            if self.parked.is_some() && !crate::snip::has_pending() && !self.snip.active() && self.menu.is_none() {
+            if self.parked.is_some() && self.park_tool > 0 {
+                self.park_tool -= 1;
+                if self.win_visible {
+                    self.park_tool = 0;
+                    sys::taskbar_button("Ferrocap", false);
+                } else {
+                    ctx.request_repaint();
+                }
+            }
+            if self.parked.is_some() && !crate::snip::has_pending() && !self.snip.active() && self.menu.is_none() && !crate::closing_viewports(ctx) {
                 let r = self.parked.take().unwrap();
+                self.park_tool = 0;
                 if std::mem::take(&mut self.snip_restore) {
+                    // coming back for real without being hidden first: put its taskbar button back
+                    sys::taskbar_button("Ferrocap", true);
                     // snip started from Ferrocap's own button: come back where it was (it used to stay
                     // hidden here, which looked like the app had closed)
-                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(r.min));
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    self.start_reveal(ctx, r.min);
                 } else {
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(r.min));
+                    // Hide it first, while it's still off-screen (Windows' fade-out then happens where
+                    // nobody sees it), and move it back on a later frame once it's hidden. Moving first
+                    // showed a blank white window fading out. All through winit, so it always knows the
+                    // window's real state (hiding it behind winit's back made later snips stall or not open).
+                    crate::snip::snip_event("unpark");
+                            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                    self.move_back = Some(r.min);
                 }
             }
             if crate::snip::has_pending() || self.snip.active() {
                 ctx.request_repaint();
+                self.snip_restore_at = None;
+            }
+            if crate::snip::overlay_busy() {
+                self.snip_restore_at = None; // the overlay window is up: the snip did come up
+            }
+            // the snip button hid the window but no snip came up (the screen grab failed): don't leave
+            // Ferrocap invisible, as if it had closed
+            if self.snip_restore && self.parked.is_none() && self.snip_restore_at.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
+                self.snip_restore = false;
+                self.snip_restore_at = None;
+                self.core.request_show();
+            }
+            if self.snip_restore_at.is_some() {
+                ctx.request_repaint_after(Duration::from_millis(200));
             }
             if self.menu.is_some() {
                 ctx.request_repaint();
             }
             if self.core.show_request.swap(false, Ordering::SeqCst) {
-                if let Some(r) = self.parked.take() {
-                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(r.min));
-                }
                 self.hide_frames = 0;
-                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
+                if let Some(r) = self.parked.take() {
+                    self.park_tool = 0;
+                    sys::taskbar_button("Ferrocap", true);
+                    self.start_reveal(ctx, r.min);
+                } else if !self.win_visible || minimized {
+                    if self.reveal.is_none() {
+                        let r = ctx.input(|i| i.viewport().outer_rect).unwrap_or(Rect::from_min_size(pos2(100.0, 100.0), vec2(1360.0, 860.0)));
+                        // a window hidden while minimized reports a far-off spot: center it instead
+                        let target = if r.min.x < -10000.0 || r.min.y < -10000.0 {
+                            let mon = ctx.input(|i| i.viewport().monitor_size).unwrap_or(vec2(1920.0, 1080.0));
+                            pos2(((mon.x - r.width()) / 2.0).max(0.0), ((mon.y - r.height()) / 2.0).max(0.0))
+                        } else {
+                            r.min
+                        };
+                        self.start_reveal(ctx, target);
+                    }
+                } else {
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
                 self.core.library_dirty.store(true, Ordering::SeqCst);
             }
             if self.core.quit_request.load(Ordering::SeqCst) && !self.quitting {
                 self.quitting = true;
+                // a recording in progress is saved before Ferrocap closes
+                if let Some(r) = self.core.engine.stop_recording() {
+                    let _ = crate::engine::finish_recording(r);
+                }
                 if let Some(e) = self.editor.as_mut() {
                     e.stop();
                 }
                 self.core.engine.shutdown();
-                ctx.send_viewport_cmd(ViewportCommand::Close);
+                // hide first: destroying a visible window made Windows flash it white
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            }
+            if self.quitting {
+                self.quit_frames += 1;
+                if self.quit_frames >= 3 {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+                ctx.request_repaint();
+            }
+            if self.reveal.is_some() {
+                self.hiding_at = None;
+            }
+            if let Some(t0) = self.hiding_at {
+                if t0.elapsed() >= Duration::from_millis(130) {
+                    self.hiding_at = None;
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                } else {
+                    ctx.request_repaint();
+                }
             }
             if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                if self.hiding_at.is_none() {
+                    self.hiding_at = Some(Instant::now());
+                    ctx.request_repaint();
+                }
                 if let Some(e) = self.editor.as_mut() {
                     e.stop();
                 }
@@ -7700,7 +10115,7 @@ mod ui {
             }
         }
 
-        fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        fn ui_inner(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
             let ctx = ui.ctx().clone();
             if self.hide_frames > 0 {
                 self.hide_frames -= 1;
@@ -7715,12 +10130,13 @@ mod ui {
                     _ => Page::Live,
                 });
             }
-            if self.menu.is_some() && sys::main_window_visible() {
+            if self.menu.is_some() && self.win_visible {
                 self.tray_menu(&ctx);
             }
-            if sys::main_window_visible() {
+            if self.win_visible {
                 self.snip.poll(&ctx);
                 self.snip.ui(&ctx);
+                crate::pump_closing_viewports(&ctx);
             }
             if self.parked.is_some() {
                 // the main window is only parked off-screen to host the snip / menu windows: nobody can
@@ -7728,78 +10144,169 @@ mod ui {
                 ctx.request_repaint();
                 return;
             }
-            if !ui.input(|i| i.viewport().visible()).unwrap_or(true) {
+            // hidden in the tray: draw nothing (egui still thought the window was visible here and redrew
+            // the whole Overview ~9 times a second while you were in a game)
+            if !self.win_visible || !ui.input(|i| i.viewport().visible()).unwrap_or(true) || ui.input(|i| i.viewport().minimized).unwrap_or(false) {
                 return; // hidden: only the tray menu needed this pass
             }
             if self.styled_window < 3 {
                 sys::style_own_window();
                 self.styled_window += 1;
             }
-            if s.theme != self.theme {
+            if s.theme != self.theme || s.custom_theme != self.custom_theme {
+                let theme_changed = s.theme != self.theme;
+                let accent_changed = s.custom_theme.accent != self.custom_theme.accent;
                 self.theme = s.theme;
+                self.custom_theme = s.custom_theme;
+                set_custom(s.custom_theme);
                 set_theme(s.theme);
                 apply_visuals(&ctx);
+                if theme_changed || (s.theme == ThemeId::Custom && accent_changed) {
+                    // Refresh sidebar logo & schedule window/tray icon refresh (debounced while dragging the color wheel)
+                    let (raw, lw, lh) = crate::theme::logo_rgba(128, false);
+                    self.logo = ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([lw as usize, lh as usize], &raw), egui::TextureOptions::LINEAR);
+                    self.icon_refresh_at = Some(Instant::now() + Duration::from_millis(if theme_changed { 0 } else { 220 }));
+                }
+            }
+            if let Some(at) = self.icon_refresh_at {
+                if Instant::now() >= at {
+                    self.icon_refresh_at = None;
+                    let (rgba, width, height) = crate::tray::rounded_rgba(64);
+                    ctx.send_viewport_cmd(ViewportCommand::Icon(Some(std::sync::Arc::new(egui::IconData { rgba, width, height }))));
+                    crate::tray::update_icon();
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(60));
+                }
             }
             if self.core.library_dirty.swap(false, Ordering::SeqCst) {
-                self.library.rescan(&s.clips_dir, &s.shots_dir);
+                crate::prof::time("rescan", || self.library.rescan(&s.clips_dir, &s.shots_dir));
             }
             if let Some(p) = self.core.open_in_editor.lock().unwrap().take() {
                 self.open_editor(&p);
             }
-            let stats = self.core.engine.stats();
-            self.sample(&stats);
+            let stats = crate::prof::time("stats", || self.core.engine.stats());
+            crate::prof::time("sample", || self.sample(&stats));
 
             let p = pal();
             let full = ui.max_rect();
+            // Always paint the solid opaque canvas FIRST so transitions never expose the raw surface.
+            let root_pt = ui.painter().clone();
+            root_pt.rect_filled(full, CornerRadius::ZERO, p.bg);
+            theme_ambient(&root_pt, full, ui.input(|i| i.time) as f32);
+
             let side_w = ctx.animate_bool_with_time(ui.scope_id().with("collapse"), self.side_collapsed, 0.18);
             let side_w = egui::lerp(256.0..=76.0, side_w);
             let side = Rect::from_min_max(full.min, pos2(full.left() + side_w, full.bottom()));
             let main = Rect::from_min_max(pos2(side.right(), full.top()), full.max);
-            let pt = ui.painter().clone();
-            pt.rect_filled(full, CornerRadius::ZERO, p.bg);
-            pt.line_segment([side.right_top(), side.right_bottom()], Stroke::new(1.0, p.line));
 
-            ui.scope_builder(UiBuilder::new().max_rect(side), |ui| self.sidebar(ui, &stats));
-            ui.scope_builder(UiBuilder::new().max_rect(main), |ui| {
-                let top = Rect::from_min_size(main.min + vec2(28.0, 0.0), vec2(main.width() - 44.0, 72.0));
-                pt.line_segment([pos2(main.left(), top.bottom()), pos2(main.right(), top.bottom())], Stroke::new(1.0, p.line));
-                self.topbar(ui, top, &stats);
-                let fade = (self.page_changed.elapsed().as_secs_f32() / 0.28).min(1.0);
-                let ease = 1.0 - (1.0 - fade).powi(3);
-                let content = Rect::from_min_max(pos2(main.left() + 28.0, top.bottom() + 22.0), main.max - vec2(28.0, 22.0))
-                    .translate(vec2(0.0, (1.0 - ease) * 14.0));
-                ui.scope_builder(UiBuilder::new().max_rect(content), |ui| {
-                    if fade < 1.0 {
-                        ui.set_opacity(ease);
-                        ui.ctx().request_repaint();
-                    }
-                    match self.page {
-                        Page::Live => self.page_live(ui, content, &stats, &s),
-                        Page::Library => self.page_library(ui, content, &s),
-                        Page::Editor => self.page_editor(ui, content),
-                        Page::Settings => self.page_settings(ui, content, &stats),
-                    }
+            // smooth open / close-to-tray transition opacity applied only to foreground content
+            let fade_opacity = if let Some(t0) = self.hiding_at {
+                let k = (1.0 - t0.elapsed().as_secs_f32() / 0.13).clamp(0.0, 1.0);
+                ctx.request_repaint();
+                k * k
+            } else if let Some(t0) = self.reveal_fade {
+                let k = (t0.elapsed().as_secs_f32() / 0.16).min(1.0);
+                if k >= 1.0 {
+                    self.reveal_fade = None;
+                    1.0
+                } else {
+                    ctx.request_repaint();
+                    1.0 - (1.0 - k).powi(3)
+                }
+            } else {
+                1.0
+            };
+
+            // keep social session / avatar fresh so the top bar always reflects the signed-in account
+            self.social.tick(&ctx);
+
+            ui.scope_builder(UiBuilder::new().max_rect(full), |ui| {
+                if fade_opacity < 1.0 {
+                    ui.set_opacity(fade_opacity);
+                }
+                let pt = ui.painter().clone();
+                pt.line_segment([side.right_top(), side.right_bottom()], Stroke::new(1.0, p.line));
+                crate::prof::time("sidebar", || ui.scope_builder(UiBuilder::new().max_rect(side), |ui| self.sidebar(ui, &stats)));
+                ui.scope_builder(UiBuilder::new().max_rect(main), |ui| {
+                    let top = Rect::from_min_size(main.min + vec2(28.0, 0.0), vec2(main.width() - 44.0, 72.0));
+                    pt.line_segment([pos2(main.left(), top.bottom()), pos2(main.right(), top.bottom())], Stroke::new(1.0, p.line));
+                    crate::prof::time("topbar", || self.topbar(ui, top, &stats));
+                    let fade = (self.page_changed.elapsed().as_secs_f32() / 0.28).min(1.0);
+                    let ease = 1.0 - (1.0 - fade).powi(3);
+                    let content = Rect::from_min_max(pos2(main.left() + 28.0, top.bottom() + 22.0), main.max - vec2(28.0, 22.0))
+                        .translate(vec2(0.0, (1.0 - ease) * 14.0));
+                    ui.scope_builder(UiBuilder::new().max_rect(content), |ui| {
+                        if fade < 1.0 {
+                            ui.set_opacity(ease);
+                            ui.ctx().request_repaint();
+                        }
+                        match self.page {
+                            Page::Live => crate::prof::time("page_live", || self.page_live(ui, content, &stats, &s)),
+                            Page::Library => crate::prof::time("page_library", || self.page_library(ui, content, &s)),
+                            Page::Social => self.social.ui(ui, content),
+                            Page::Editor => self.page_editor(ui, content),
+                            Page::Settings => self.page_settings(ui, content, &stats),
+                        }
+                    });
                 });
             });
-            pt.rect_stroke(full, CornerRadius::ZERO, Stroke::new(1.0, p.line), StrokeKind::Inside);
+            root_pt.rect_stroke(full, CornerRadius::ZERO, Stroke::new(1.0, p.line), StrokeKind::Inside);
 
+            // switching category (or leaving the library) closes the video preview
+            if self.lib_cat != self.viewer_cat || self.lib_tab != self.viewer_tab {
+                self.viewer_cat = self.lib_cat.clone();
+                self.viewer_tab = self.lib_tab;
+                if self.viewer.is_some() {
+                    self.close_viewer();
+                }
+            }
             if let Some(p) = self.view_req.take() {
                 self.open_viewer(&p);
+            }
+            if let Some(c) = self.social.open.take() {
+                self.open_remote(c);
+            }
+            if self.social.post.is_some() {
+                self.social.tick(&ctx);
+                if self.social.post_dialog_ui(&ctx) {
+                    self.go(Page::Social);
+                    self.social.view = crate::social::View::Account;
+                }
             }
             if self.viewer.is_some() {
                 let area = Rect::from_min_max(pos2(main.left(), main.top()), main.max);
                 ui.scope_builder(UiBuilder::new().max_rect(area), |ui| self.viewer_ui(ui, area));
             }
-            self.toasts(&ctx);
+            crate::prof::time("toasts", || self.toasts(&ctx));
+            if let Some((_, n)) = self.reveal.as_mut() {
+                *n += 1;
+            }
             let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
-            let every = match self.page {
-                Page::Live if focused => 16,
-                Page::Live => 33,
-                Page::Editor => 50,
-                _ if self.rebinding.is_some() => 16,
-                _ => 120,
+            let in_game_bg = !focused && procs::game_name().is_some();
+            let native_ms = (1000 / sys::primary_hz().max(60)).clamp(6, 16) as u64;
+            let every = if in_game_bg {
+                // game is running while Ferrocap sits unfocused (e.g. on a second monitor):
+                // throttle UI redraws to ~5 fps so Ferrocap uses virtually zero GPU/CPU
+                200
+            } else {
+                match self.page {
+                    Page::Live if focused => native_ms,
+                    Page::Live => 66,
+                    Page::Editor if focused => native_ms,
+                    Page::Editor => 50,
+                    _ if self.rebinding.is_some() => native_ms,
+                    _ if focused => 60,
+                    _ => 120,
+                }
             };
-            ctx.request_repaint_after(Duration::from_millis(every));
+            if crate::snip::has_pending() || self.snip.active() {
+                // a snip is open: draw the next frame right away (a repaint asked for in `logic` is cleared
+                // when the frame starts, so this "in 33 ms" alone held the snip at 30 fps whenever
+                // Ferrocap's own window was open behind it)
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(every));
+            }
         }
     }
 
@@ -7878,6 +10385,7 @@ mod ui {
                     }
                 }
                 Page::Settings => crumbs.push("Settings".into()),
+                Page::Social => crumbs.push("Social".into()),
             }
             let mut x = r.left();
             let n = crumbs.len();
@@ -7894,7 +10402,7 @@ mod ui {
                 }
             }
 
-            // right side, right to left: window buttons, Save clip, snip, buffer length, search
+            // right side, right to left: window buttons, account pill, Save clip, record, snip, search
             let mut x = r.right();
             for (k, kind) in [(0, "close"), (1, "max"), (2, "min")] {
                 let rr = Rect::from_min_size(pos2(x - 32.0, cy - 16.0), vec2(32.0, 32.0));
@@ -7906,7 +10414,8 @@ mod ui {
                     pt.rect_filled(rr, CornerRadius::same(8), alpha(target, h));
                 }
                 let c = rr.center();
-                let st = Stroke::new(1.2, mix(p.muted, Color32::WHITE, h));
+                let hover_fg = if k == 0 { Color32::WHITE } else { p.text };
+                let st = Stroke::new(1.2, mix(p.muted, hover_fg, h));
                 match kind {
                     "close" => {
                         pt.line_segment([c + vec2(-4.5, -4.5), c + vec2(4.5, 4.5)], st);
@@ -7933,87 +10442,144 @@ mod ui {
                     });
                 }
             }
-            x -= 14.0;
+            x -= 12.0;
+
+            // account pill: signed-in avatar + name, or clean Sign in button
+            {
+                let playing = procs::game_name().is_some();
+                if let Some(me) = self.social.signed_in().cloned() {
+                    let dn = truncate(ui, &me.display_name, &semibold(13.0), 110.0);
+                    let gn = pt.layout_no_wrap(dn, semibold(13.0), p.text);
+                    let aw = (36.0 + gn.size().x + 14.0).clamp(84.0, 170.0);
+                    let ar = Rect::from_min_size(pos2(x - aw, cy - 18.0), vec2(aw, 36.0));
+                    let resp = ui.interact(ar, ui.scope_id().with("top-account"), Sense::click());
+                    let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.14);
+                    pt.rect_filled(ar, CornerRadius::same(18), mix(p.panel, p.panel2, h));
+                    pt.rect_stroke(ar, CornerRadius::same(18), Stroke::new(1.0, mix(p.line2, p.accent, h * 0.45)), StrokeKind::Inside);
+                    let ac = pos2(ar.left() + 18.0, cy);
+                    self.social.draw_avatar(&pt, ac, 12.0, &me.display_name, &me.avatar_color, me.avatar_url.as_deref());
+                    if playing {
+                        pt.circle_filled(ac + vec2(8.5, 8.5), 4.2, p.panel);
+                        pt.circle_filled(ac + vec2(8.5, 8.5), 2.8, p.good);
+                    }
+                    pt.galley(pos2(ar.left() + 36.0, cy - gn.size().y / 2.0), gn, p.text);
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("View @{}'s profile", me.username)).clicked() {
+                        self.go(Page::Social);
+                        self.social.open_profile(None);
+                    }
+                    x = ar.left() - 12.0;
+                } else {
+                    let gn = pt.layout_no_wrap("Sign in".to_string(), semibold(13.0), p.text);
+                    let aw = gn.size().x + 42.0;
+                    let ar = Rect::from_min_size(pos2(x - aw, cy - 18.0), vec2(aw, 36.0));
+                    let resp = ui.interact(ar, ui.scope_id().with("top-signin"), Sense::click());
+                    let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.14);
+                    pt.rect_filled(ar, CornerRadius::same(18), mix(p.panel, alpha(p.accent, 0.16), h));
+                    pt.rect_stroke(ar, CornerRadius::same(18), Stroke::new(1.0, mix(p.line2, p.accent, 0.35 + h * 0.55)), StrokeKind::Inside);
+                    draw_icon(&pt, Icon::User, pos2(ar.left() + 18.0, cy), mix(p.muted, p.accent, h), 0.65);
+                    pt.galley(pos2(ar.left() + 30.0, cy - gn.size().y / 2.0), gn, p.text);
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Sign in to Ferrocap Social").clicked() {
+                        self.go(Page::Social);
+                        self.social.view = crate::social::View::Account;
+                    }
+                    x = ar.left() - 12.0;
+                }
+                // subtle separator between account and capture controls
+                pt.line_segment([pos2(x + 2.0, cy - 11.0), pos2(x + 2.0, cy + 11.0)], Stroke::new(1.0, p.line));
+                x -= 10.0;
+            }
+
             let s = self.core.settings();
             // primary: Save clip
             {
                 let key = s.clip_key.label();
-                let g = pt.layout_no_wrap("Save clip".to_string(), semibold(14.5), p.bg);
-                let gk = pt.layout_no_wrap(key.clone(), semibold(12.0), alpha(p.bg, 0.6));
-                let bw = g.size().x + gk.size().x + 62.0;
-                let br = Rect::from_min_size(pos2(x - bw, cy - 20.0), vec2(bw, 40.0));
+                let g = pt.layout_no_wrap("Save clip".to_string(), semibold(13.5), p.bg);
+                let gk = pt.layout_no_wrap(key.clone(), semibold(11.5), alpha(p.bg, 0.6));
+                let bw = g.size().x + gk.size().x + 54.0;
+                let br = Rect::from_min_size(pos2(x - bw, cy - 18.0), vec2(bw, 36.0));
                 let resp = ui.interact(br, ui.scope_id().with("savebtn"), Sense::click());
                 let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
-                pt.rect_filled(br, CornerRadius::same(20), mix(p.text, Color32::WHITE, h));
-                let c = pos2(br.left() + 22.0, cy);
-                let ink = Stroke::new(1.8, p.bg);
-                pt.line_segment([c + vec2(-4.5, 0.5), c + vec2(-1.3, 3.6)], ink);
-                pt.line_segment([c + vec2(-1.3, 3.6), c + vec2(4.8, -3.6)], ink);
-                pt.galley(pos2(br.left() + 36.0, cy - g.size().y / 2.0), g.clone(), p.bg);
-                pt.galley(pos2(br.left() + 44.0 + g.size().x, cy - gk.size().y / 2.0), gk, p.bg);
-                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Save the last {} s", s.buffer_secs)).clicked() {
+                let fill = mix(p.text, p.accent, h * 0.25);
+                let fg = on(fill);
+                pt.rect_filled(br, CornerRadius::same(18), fill);
+                let c = pos2(br.left() + 19.0, cy);
+                let ink = Stroke::new(1.8, fg);
+                pt.line_segment([c + vec2(-4.0, 0.5), c + vec2(-1.2, 3.3)], ink);
+                pt.line_segment([c + vec2(-1.2, 3.3), c + vec2(4.4, -3.3)], ink);
+                pt.galley(pos2(br.left() + 31.0, cy - g.size().y / 2.0), g.clone(), fg);
+                pt.galley(pos2(br.left() + 39.0 + g.size().x, cy - gk.size().y / 2.0), gk, alpha(fg, 0.65));
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Save the last {} s ({})", s.buffer_secs, s.clip_key.label())).clicked() {
                     self.core.save_clip();
+                }
+                x = br.left() - 8.0;
+            }
+            // record: compact round button (expands smoothly to a live timer pill while recording)
+            {
+                let rec = self.core.engine.recording_secs();
+                let (bw, label) = match rec {
+                    Some(t) => (90.0, format!("{}:{:02}", t as u32 / 60, t as u32 % 60)),
+                    None => (36.0, String::new()),
+                };
+                let br = Rect::from_min_size(pos2(x - bw, cy - 18.0), vec2(bw, 36.0));
+                let resp = ui.interact(br, ui.scope_id().with("recbtn"), Sense::click());
+                let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+                let red = Color32::from_rgb(0xe5, 0x48, 0x3d);
+                if rec.is_some() {
+                    let t = ui.input(|i| i.time) as f32;
+                    pt.rect_filled(br, CornerRadius::same(18), mix(alpha(red, 0.18), alpha(red, 0.30), h));
+                    pt.rect_stroke(br, CornerRadius::same(18), Stroke::new(1.0, alpha(red, 0.6)), StrokeKind::Inside);
+                    pt.rect_filled(Rect::from_center_size(pos2(br.left() + 18.0, cy), vec2(10.0, 10.0)), CornerRadius::same(2), red);
+                    pt.circle_filled(pos2(br.left() + 33.0, cy), 3.0, alpha(red, 0.5 + 0.5 * (t * 3.0).sin().abs()));
+                    pt.text(pos2(br.left() + 43.0, cy), Align2::LEFT_CENTER, label, semibold(13.0), p.text);
+                    ui.ctx().request_repaint_after(Duration::from_millis(250));
+                } else {
+                    pt.circle_filled(br.center(), 18.0, mix(p.panel, p.panel3, h));
+                    pt.circle_stroke(br.center(), 17.5, Stroke::new(1.0, p.line2));
+                    pt.circle_filled(br.center(), 6.0, mix(alpha(red, 0.85), red, h));
+                }
+                let tip = if rec.is_some() { format!("Stop and save the recording ({})", s.record_key.label()) } else { format!("Record the screen until you stop ({})", s.record_key.label()) };
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() {
+                    self.core.toggle_recording();
+                }
+                x = br.left() - 8.0;
+            }
+            // snip: compact round icon button
+            {
+                let br = Rect::from_center_size(pos2(x - 18.0, cy), vec2(36.0, 36.0));
+                let resp = ui.interact(br, ui.scope_id().with("snipbtn"), Sense::click());
+                let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+                pt.circle_filled(br.center(), 18.0, mix(p.panel, p.panel3, h));
+                pt.circle_stroke(br.center(), 17.5, Stroke::new(1.0, p.line2));
+                draw_icon(&pt, Icon::Crop, br.center(), mix(p.muted, p.text, h), 0.72);
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Snip part of the screen (Win+Shift+S)").clicked() {
+                    sys::hide_own_window("Ferrocap");
+                    ui.ctx().send_viewport_cmd(ViewportCommand::Visible(false));
+                    self.snip_restore = true;
+                    self.snip_restore_at = Some(Instant::now());
+                    crate::snip::trigger(250, true);
                 }
                 x = br.left() - 10.0;
             }
-            // snip: round icon button
+            // search with a Ctrl K hint (smoothly widens on focus)
             {
-                let br = Rect::from_center_size(pos2(x - 20.0, cy), vec2(40.0, 40.0));
-                let resp = ui.interact(br, ui.scope_id().with("snipbtn"), Sense::click());
-                let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
-                pt.circle_filled(br.center(), 20.0, mix(p.panel, p.panel3, h));
-                pt.circle_stroke(br.center(), 19.5, Stroke::new(1.0, p.line2));
-                draw_icon(&pt, Icon::Crop, br.center(), mix(p.muted, p.text, h), 0.8);
-                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Snip part of the screen (Win+Shift+S)").clicked() {
-                    ui.ctx().send_viewport_cmd(ViewportCommand::Visible(false));
-                    self.snip_restore = true;
-                    crate::snip::trigger(250, true);
-                }
-                x = br.left() - 12.0;
-            }
-            // buffer length, as a pill group
-            {
-                let opts: [(u32, &str); 4] = [(15, "15 s"), (30, "30 s"), (60, "1 min"), (120, "2 min")];
-                let cell = 58.0;
-                let gr = Rect::from_min_size(pos2(x - cell * 4.0 - 8.0, cy - 20.0), vec2(cell * 4.0 + 8.0, 40.0));
-                pt.rect_filled(gr, CornerRadius::same(20), p.panel);
-                pt.rect_stroke(gr, CornerRadius::same(20), Stroke::new(1.0, p.line2), StrokeKind::Inside);
-                let sel_i = opts.iter().position(|o| o.0 == s.buffer_secs).unwrap_or(1) as f32;
-                let sel_a = ui.ctx().animate_value_with_time(ui.scope_id().with("buf-sel"), sel_i, 0.16);
-                let sr = Rect::from_min_size(pos2(gr.left() + 4.0 + sel_a * cell, gr.top() + 4.0), vec2(cell, 32.0));
-                pt.rect_filled(sr, CornerRadius::same(16), p.panel3);
-                for (i, (v, label)) in opts.iter().enumerate() {
-                    let cr = Rect::from_min_size(pos2(gr.left() + 4.0 + i as f32 * cell, gr.top() + 4.0), vec2(cell, 32.0));
-                    let resp = ui.interact(cr, ui.scope_id().with(("buf", i)), Sense::click());
-                    let on = s.buffer_secs == *v;
-                    pt.text(cr.center(), Align2::CENTER_CENTER, *label, if on { semibold(13.0) } else { body(13.0) }, if on || resp.hovered() { p.text } else { p.muted });
-                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Replay buffer length").clicked() && !on {
-                        let mut ns = s.clone();
-                        ns.buffer_secs = *v;
-                        self.core.apply(ns);
-                    }
-                }
-                x = gr.left() - 12.0;
-            }
-            // search with a Ctrl K hint
-            {
-                let sw = (x - r.left() - 260.0).clamp(180.0, 300.0);
-                let sr = Rect::from_min_size(pos2(x - sw, cy - 20.0), vec2(sw, 40.0));
                 let sid = ui.scope_id().with("search-box");
                 let focused = ui.ctx().memory(|m| m.has_focus(sid));
                 if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::K)) {
                     ui.ctx().memory_mut(|m| m.request_focus(sid));
                 }
-                let focus = ui.ctx().animate_bool_with_time(ui.scope_id().with("sfocus"), focused || !self.search.is_empty(), 0.15);
-                pt.rect_filled(sr, CornerRadius::same(20), p.panel);
-                pt.rect_stroke(sr, CornerRadius::same(20), Stroke::new(1.0, mix(p.line2, p.accent, focus * 0.6)), StrokeKind::Inside);
-                draw_icon(&pt, Icon::Search, pos2(sr.left() + 20.0, cy), mix(p.muted, p.text, focus), 0.8);
-                let kr = Rect::from_min_size(pos2(sr.right() - 52.0, cy - 11.0), vec2(42.0, 22.0));
+                let focus = ui.ctx().animate_bool_with_time(ui.scope_id().with("sfocus"), focused || !self.search.is_empty(), 0.16);
+                let max_sw = (x - r.left() - 220.0).max(150.0);
+                let sw = egui::lerp(185.0..=250.0, focus).min(max_sw);
+                let sr = Rect::from_min_size(pos2(x - sw, cy - 18.0), vec2(sw, 36.0));
+                pt.rect_filled(sr, CornerRadius::same(18), p.panel);
+                pt.rect_stroke(sr, CornerRadius::same(18), Stroke::new(1.0, mix(p.line2, p.accent, focus * 0.6)), StrokeKind::Inside);
+                draw_icon(&pt, Icon::Search, pos2(sr.left() + 18.0, cy), mix(p.muted, p.text, focus), 0.72);
+                let kr = Rect::from_min_size(pos2(sr.right() - 48.0, cy - 10.0), vec2(38.0, 20.0));
                 if self.search.is_empty() {
                     pt.rect_filled(kr, CornerRadius::same(6), p.panel3);
-                    pt.text(kr.center(), Align2::CENTER_CENTER, "Ctrl K", body(11.0), p.muted);
+                    pt.text(kr.center(), Align2::CENTER_CENTER, "Ctrl K", body(10.5), p.muted);
                 }
-                let te = Rect::from_min_max(pos2(sr.left() + 38.0, cy - 11.0), pos2(kr.left() - 6.0, cy + 11.0));
+                let te = Rect::from_min_max(pos2(sr.left() + 34.0, cy - 10.0), pos2(kr.left() - 4.0, cy + 10.0));
                 let before = self.search.clone();
                 ui.scope_builder(UiBuilder::new().max_rect(te), |ui| {
                     ui.add(
@@ -8021,7 +10587,7 @@ mod ui {
                             .id(sid)
                             .frame(egui::Frame::NONE)
                             .hint_text(egui::RichText::new("Search clips").color(p.dim))
-                            .font(body(14.0))
+                            .font(body(13.5))
                             .desired_width(te.width())
                             .align(Align2::LEFT_CENTER),
                     );
@@ -8059,42 +10625,49 @@ mod ui {
                 self.side_collapsed = !self.side_collapsed;
             }
 
-            // capture card (like a workspace switcher): what's being recorded right now
+            // capture card (clean live game presence & status)
             let mut y = brand.bottom() + 4.0;
             if !collapsed {
                 let game = procs::state().lock().unwrap().game.clone();
-                let cr = Rect::from_min_size(pos2(x0, y), vec2(w, 64.0));
+                let is_game = game.is_some();
+                let cr = Rect::from_min_size(pos2(x0, y), vec2(w, 62.0));
                 let resp = ui.interact(cr, ui.scope_id().with("capcard"), Sense::click());
                 let hv = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.14);
+                let live_rec = matches!(stats.state, State::Recording);
                 pt.rect_filled(cr, CornerRadius::same(12), mix(p.panel, p.panel2, hv));
-                pt.rect_stroke(cr, CornerRadius::same(12), Stroke::new(1.0, p.line), StrokeKind::Inside);
-                let ir = Rect::from_min_size(cr.min + vec2(10.0, 10.0), vec2(44.0, 44.0));
-                pt.rect_filled(ir, CornerRadius::same(9), mix(p.panel2, p.accent, 0.18));
+                pt.rect_stroke(cr, CornerRadius::same(12), Stroke::new(1.0, mix(p.line, p.line2, hv)), StrokeKind::Inside);
+                let ir = Rect::from_min_size(cr.min + vec2(10.0, 10.0), vec2(42.0, 42.0));
+                pt.rect_filled(ir, CornerRadius::same(10), p.panel2);
+                pt.rect_stroke(ir, CornerRadius::same(10), Stroke::new(1.0, p.line), StrokeKind::Inside);
                 match game.as_ref().and_then(|g| self.game_icon(ui.ctx(), g)) {
                     Some(tex) => {
-                        egui::Image::from_texture((tex, vec2(30.0, 30.0))).corner_radius(CornerRadius::same(6)).paint_at(ui, Rect::from_center_size(ir.center(), vec2(30.0, 30.0)));
+                        egui::Image::from_texture((tex, vec2(28.0, 28.0))).corner_radius(CornerRadius::same(7)).paint_at(ui, Rect::from_center_size(ir.center(), vec2(28.0, 28.0)));
                     }
-                    None => draw_icon(&pt, if game.is_some() { Icon::Gamepad } else { Icon::Live }, ir.center(), p.accent, 1.0),
+                    None => draw_icon(&pt, if is_game { Icon::Gamepad } else { Icon::Live }, ir.center(), if is_game { p.text } else { p.accent }, 0.9),
                 }
-                let name = game.as_ref().map(|g| g.name.clone()).unwrap_or_else(|| "Your screen".into());
-                let nm = truncate(ui, &name, &semibold(15.0), w - 96.0);
-                pt.text(pos2(ir.right() + 12.0, cr.top() + 23.0), Align2::LEFT_CENTER, nm, semibold(15.0), p.text);
-                let (state, col) = match &stats.state {
+                let name = game.as_ref().map(|g| g.name.clone()).unwrap_or_else(|| "Desktop".into());
+                let nm = truncate(ui, &name, &semibold(14.5), w - 92.0);
+                pt.text(pos2(ir.right() + 12.0, cr.top() + 22.0), Align2::LEFT_CENTER, nm, semibold(14.5), p.text);
+                let (state, dot_col) = match &stats.state {
+                    State::Recording if is_game => ("Clipping", p.good),
                     State::Recording => ("Recording", p.good),
                     State::Paused => ("Paused", p.muted),
-                    State::WaitingForGame => ("Waiting for a game", p.accent2),
+                    State::WaitingForGame => ("Waiting for game", p.accent2),
                     State::Error(_) => ("Restarting…", p.warn),
                     _ => ("Starting…", p.accent2),
                 };
-                let src = if stats.info.source.is_empty() { String::new() } else { format!(" · {}", stats.info.source) };
-                let sub = truncate(ui, &format!("{state}{src}"), &body(12.5), w - 104.0);
-                pt.circle_filled(pos2(ir.right() + 15.0, cr.top() + 44.0), 3.0, col);
-                pt.text(pos2(ir.right() + 23.0, cr.top() + 44.0), Align2::LEFT_CENTER, sub, body(12.5), p.muted);
+                let dot_c = pos2(ir.right() + 15.0, cr.top() + 42.0);
+                if live_rec {
+                    pt.circle_filled(dot_c, 5.2, alpha(dot_col, 0.22));
+                }
+                pt.circle_filled(dot_c, 3.0, dot_col);
+                let sub = truncate(ui, state, &body(12.5), w - 104.0);
+                pt.text(pos2(ir.right() + 24.0, cr.top() + 42.0), Align2::LEFT_CENTER, sub, body(12.5), p.muted);
                 draw_icon(&pt, Icon::Chevron, pos2(cr.right() - 18.0, cr.center().y), p.dim, 0.55);
                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Capture settings").clicked() {
                     self.go(Page::Settings);
                 }
-                y = cr.bottom() + 22.0;
+                y = cr.bottom() + 20.0;
             } else {
                 y += 10.0;
             }
@@ -8103,6 +10676,7 @@ mod ui {
             let items = [
                 (Page::Live, "Overview", Icon::Live, None),
                 (Page::Library, "Library", Icon::Library, Some(self.library.clips.len() + self.library.shots.len())),
+                (Page::Social, "Social", Icon::Stream, None),
                 (Page::Editor, "Editor", Icon::Editor, None),
                 (Page::Settings, "Settings", Icon::Settings, None),
             ];
@@ -8276,7 +10850,7 @@ mod ui {
             let p = pal();
             let pt = ui.painter().clone();
             let gap = 18.0;
-            let left_w = (main.width() * 0.37).clamp(330.0, 430.0);
+            let left_w = (main.width() * 0.34).clamp(300.0, 390.0);
             let left = Rect::from_min_size(main.min, vec2(left_w, main.height()));
             let right = Rect::from_min_max(pos2(left.right() + gap + 6.0, main.top()), main.max);
             pt.line_segment([pos2(left.right() + gap / 2.0 + 3.0, main.top() - 22.0), pos2(left.right() + gap / 2.0 + 3.0, main.bottom() + 22.0)], Stroke::new(1.0, p.line));
@@ -8294,73 +10868,83 @@ mod ui {
                 })
                 .cloned()
                 .collect();
-            pt.text(left.min + vec2(0.0, 12.0), Align2::LEFT_CENTER, "Recent clips", semibold(18.0), p.text);
-            pt.text(pos2(left.right(), left.top() + 12.0), Align2::RIGHT_CENTER, format!("{} of {}", clips.len().min(99), all.len()), body(13.5), p.muted);
+            pt.text(left.min + vec2(0.0, 14.0), Align2::LEFT_CENTER, "Recent clips", semibold(18.0), p.text);
+            let badge_txt = format!("{}", clips.len());
+            let bg_g = pt.layout_no_wrap(badge_txt, semibold(12.0), p.muted);
+            let br = Rect::from_min_size(pos2(left.right() - bg_g.size().x - 18.0, left.top() + 3.0), vec2(bg_g.size().x + 18.0, 22.0));
+            pt.rect_filled(br, CornerRadius::same(11), p.panel2);
+            pt.galley(br.center() - bg_g.size() / 2.0, bg_g, p.muted);
+
             // filter pills
             let mut fx = left.left();
-            let fy = left.top() + 52.0;
+            let fy = left.top() + 50.0;
             for (i, label) in ["All", "Today", "This week"].iter().enumerate() {
-                let g = pt.layout_no_wrap(label.to_string(), body(13.5), p.text);
-                let r = Rect::from_min_size(pos2(fx, fy - 17.0), vec2(g.size().x + 28.0, 34.0));
+                let g = pt.layout_no_wrap(label.to_string(), semibold(12.5), p.text);
+                let r = Rect::from_min_size(pos2(fx, fy - 15.0), vec2(g.size().x + 24.0, 30.0));
                 let resp = ui.interact(r, ui.scope_id().with(("lf", i)), Sense::click());
-                let on = self.live_filter == i as u8;
-                pt.rect_filled(r, CornerRadius::same(17), if on { p.panel2 } else if resp.hovered() { alpha(p.panel2, 0.6) } else { p.bg });
-                pt.rect_stroke(r, CornerRadius::same(17), Stroke::new(1.0, if on { p.line2 } else { p.line }), StrokeKind::Inside);
-                pt.text(r.center(), Align2::CENTER_CENTER, *label, if on { semibold(13.5) } else { body(13.5) }, if on { p.text } else { p.muted });
+                let is_on = self.live_filter == i as u8;
+                pt.rect_filled(r, CornerRadius::same(15), if is_on { p.text } else if resp.hovered() { p.panel2 } else { p.panel });
+                if !is_on {
+                    pt.rect_stroke(r, CornerRadius::same(15), Stroke::new(1.0, p.line), StrokeKind::Inside);
+                }
+                pt.text(r.center(), Align2::CENTER_CENTER, *label, if is_on { semibold(12.5) } else { body(12.5) }, if is_on { crate::theme::on(p.text) } else { p.muted });
                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     self.live_filter = i as u8;
                 }
-                fx = r.right() + 8.0;
+                fx = r.right() + 7.0;
             }
             // list
-            let list_top = fy + 30.0;
+            let list_top = fy + 26.0;
             let foot_h = 34.0;
-            let row_h = 76.0;
+            let row_h = 68.0;
             let fit = (((left.bottom() - foot_h - list_top) / row_h).floor() as usize).max(1);
             let sel_path = self.live_sel.clone().filter(|p| all.iter().any(|c| &c.path == p)).or_else(|| clips.first().map(|c| c.path.clone()));
             if clips.is_empty() {
                 let msg = if all.is_empty() { format!("No clips yet. Press {} in a game.", s.clip_key.label()) } else { "Nothing in this range.".into() };
-                pt.text(pos2(left.center().x, list_top + 80.0), Align2::CENTER_CENTER, msg, body(14.0), p.dim);
+                pt.text(pos2(left.center().x, list_top + 80.0), Align2::CENTER_CENTER, msg, body(13.5), p.dim);
             }
             for (i, c) in clips.iter().take(fit).enumerate() {
-                let rr = Rect::from_min_size(pos2(left.left() - 8.0, list_top + i as f32 * row_h), vec2(left.width() + 16.0, row_h - 4.0));
+                let rr = Rect::from_min_size(pos2(left.left() - 4.0, list_top + i as f32 * row_h), vec2(left.width() + 8.0, row_h - 6.0));
                 let resp = ui.interact(rr, ui.scope_id().with(("lrow", i)), Sense::click());
-                let on = sel_path.as_ref() == Some(&c.path);
+                let is_sel = sel_path.as_ref() == Some(&c.path);
                 let hv = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
-                if on {
-                    pt.rect_filled(rr, CornerRadius::same(14), p.panel2);
-                    pt.rect_stroke(rr, CornerRadius::same(14), Stroke::new(1.0, p.line2), StrokeKind::Inside);
+                if is_sel {
+                    pt.rect_filled(rr, CornerRadius::same(12), p.panel2);
+                    pt.rect_stroke(rr, CornerRadius::same(12), Stroke::new(1.0, mix(p.line2, p.accent, 0.35)), StrokeKind::Inside);
+                    pt.rect_filled(Rect::from_min_size(pos2(rr.left() + 1.0, rr.top() + 14.0), vec2(3.0, rr.height() - 28.0)), CornerRadius::same(2), p.accent);
                 } else if hv > 0.0 {
-                    pt.rect_filled(rr, CornerRadius::same(14), alpha(p.panel2, 0.55 * hv));
+                    pt.rect_filled(rr, CornerRadius::same(12), alpha(p.panel2, 0.65 * hv));
                 }
                 let meta = self.library.meta(c);
-                let tr = Rect::from_min_size(pos2(rr.left() + 12.0, rr.center().y - 26.0), vec2(56.0, 52.0));
+                // true 16:9 thumbnail tile
+                let tr = Rect::from_min_size(pos2(rr.left() + 12.0, rr.center().y - 21.0), vec2(74.0, 42.0));
                 match meta.as_ref().and_then(|m| m.thumb.clone()) {
                     Some(t) => {
-                        // the clip's real thumbnail, cropped to fill the tile
                         let uri = format!("file:///{}", t.display().to_string().replace('\\', "/"));
-                        let (iw, ih) = (16.0f32, 9.0f32);
-                        let k = (tr.width() / iw).max(tr.height() / ih);
-                        let (uw, uh) = (tr.width() / (iw * k), tr.height() / (ih * k));
-                        let uv = Rect::from_center_size(pos2(0.5, 0.5), vec2(uw, uh));
-                        egui::Image::new(uri).uv(uv).corner_radius(CornerRadius::same(9)).paint_at(ui, tr);
+                        egui::Image::new(uri).corner_radius(CornerRadius::same(8)).paint_at(ui, tr);
                     }
                     None => {
-                        pt.rect_filled(tr, CornerRadius::same(9), mix(p.panel2, p.accent, 0.2));
+                        pt.rect_filled(tr, CornerRadius::same(8), mix(p.panel2, p.accent, 0.16));
+                        draw_icon(&pt, Icon::Clip, tr.center(), p.dim, 0.7);
                     }
                 }
+                if hv > 0.15 {
+                    pt.rect_filled(tr, CornerRadius::same(8), alpha(Color32::BLACK, 0.35 * hv));
+                    let pc = tr.center();
+                    pt.add(egui::Shape::convex_polygon(vec![pc + vec2(-4.0, -5.5), pc + vec2(6.0, 0.0), pc + vec2(-4.0, 5.5)], alpha(Color32::WHITE, hv), Stroke::NONE));
+                }
                 let title = item_title(c, meta.as_ref().and_then(|m| m.game.clone()));
-                let tx = tr.right() + 14.0;
-                let nm = truncate(ui, &title, &semibold(15.0), rr.right() - tx - 70.0);
-                pt.text(pos2(tx, rr.center().y - 11.0), Align2::LEFT_CENTER, nm, semibold(15.0), p.text);
+                let tx = tr.right() + 12.0;
+                let nm = truncate(ui, &title, &semibold(14.0), rr.right() - tx - 56.0);
+                pt.text(pos2(tx, rr.center().y - 10.0), Align2::LEFT_CENTER, nm, semibold(14.0), p.text);
                 let fresh = age(c) < 600;
                 let when = library::ago(c.modified);
-                let sub = format!("{} · {}{}", when, sys::human_bytes(c.bytes), c.category.as_ref().map(|k| format!(" · {k}")).unwrap_or_default());
-                pt.circle_filled(pos2(tx + 3.0, rr.center().y + 13.0), 3.0, if fresh { p.accent } else { p.good });
-                let subt = truncate(ui, &sub, &body(13.0), rr.right() - tx - 80.0);
-                pt.text(pos2(tx + 12.0, rr.center().y + 13.0), Align2::LEFT_CENTER, subt, body(13.0), p.muted);
+                let sub = format!("{} · {}", when, sys::human_bytes(c.bytes));
+                pt.circle_filled(pos2(tx + 3.0, rr.center().y + 11.0), 2.8, if fresh { p.accent } else { p.good });
+                let subt = truncate(ui, &sub, &body(12.5), rr.right() - tx - 62.0);
+                pt.text(pos2(tx + 11.0, rr.center().y + 11.0), Align2::LEFT_CENTER, subt, body(12.5), p.muted);
                 let dur = meta.as_ref().and_then(|m| m.duration).map(library::fmt_duration).unwrap_or_else(|| "…".into());
-                pt.text(pos2(rr.right() - 16.0, rr.center().y), Align2::RIGHT_CENTER, dur, semibold(15.0), if on { p.accent } else { mix(p.muted, p.text, 0.5) });
+                pt.text(pos2(rr.right() - 12.0, rr.center().y), Align2::RIGHT_CENTER, dur, semibold(13.5), if is_sel { p.accent } else { p.muted });
                 if resp.double_clicked() {
                     self.view_req = Some(c.path.clone());
                 } else if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -8369,248 +10953,419 @@ mod ui {
             }
             let more = clips.len().saturating_sub(fit);
             let fy2 = left.bottom() - 10.0;
-            pt.text(pos2(left.left(), fy2), Align2::LEFT_CENTER, if more > 0 { format!("{more} more in your library") } else { "Double-click a clip to play it".into() }, body(13.5), p.dim);
-            let sa = Rect::from_min_size(pos2(left.right() - 70.0, fy2 - 12.0), vec2(70.0, 24.0));
+            pt.text(pos2(left.left(), fy2), Align2::LEFT_CENTER, if more > 0 { format!("+{more} more clips") } else { "Double-click to play".into() }, body(12.5), p.dim);
+            let sa = Rect::from_min_size(pos2(left.right() - 78.0, fy2 - 12.0), vec2(78.0, 24.0));
             let sr = ui.interact(sa, ui.scope_id().with("showall"), Sense::click());
-            pt.text(pos2(left.right(), fy2), Align2::RIGHT_CENTER, "Show all", body(13.5), if sr.hovered() { p.accent } else { p.text });
+            pt.text(pos2(left.right(), fy2), Align2::RIGHT_CENTER, "Show all →", semibold(12.5), if sr.hovered() { p.accent } else { p.text });
             if sr.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 self.lib_cat = None;
                 self.lib_tab = Some(library::Kind::Clip);
                 self.go(Page::Library);
             }
 
-            // ---------------- right: header
+            // ---------------- right: studio Bento dashboard
             let game = procs::state().lock().unwrap().game.clone();
-            let title = game.as_ref().map(|g| g.name.clone()).unwrap_or_else(|| "Your screen".into());
-            pt.text(right.min + vec2(0.0, 12.0), Align2::LEFT_CENTER, &title, semibold(24.0), p.text);
+            let is_game = game.is_some();
+            let live_rec = matches!(stats.state, State::Recording);
+            let t_now = ui.input(|i| i.time) as f32;
+            let hdr_icon = Rect::from_min_size(right.min + vec2(0.0, 2.0), vec2(42.0, 42.0));
+            pt.rect_filled(hdr_icon, CornerRadius::same(11), p.panel);
+            pt.rect_stroke(hdr_icon, CornerRadius::same(11), Stroke::new(1.0, p.line), StrokeKind::Inside);
+            match game.as_ref().and_then(|g| self.game_icon(ui.ctx(), g)) {
+                Some(tex) => {
+                    egui::Image::from_texture((tex, vec2(28.0, 28.0))).corner_radius(CornerRadius::same(7)).paint_at(ui, Rect::from_center_size(hdr_icon.center(), vec2(28.0, 28.0)));
+                }
+                None => draw_icon(&pt, if is_game { Icon::Gamepad } else { Icon::Live }, hdr_icon.center(), if is_game { p.text } else { p.accent }, 0.9),
+            }
+            let title = game.as_ref().map(|g| g.name.clone()).unwrap_or_else(|| "Desktop capture".into());
+            pt.text(pos2(hdr_icon.right() + 14.0, right.top() + 13.0), Align2::LEFT_CENTER, &title, display(21.0), p.text);
             let src = if stats.info.source.is_empty() { "Starting…".to_string() } else { stats.info.source.clone() };
-            let sub = format!("{src} · {} · {} fps · {}", encoder_label(&stats.info.encoder), stats.info.fps.max(s.fps.min(stats.info.fps.max(1))), match s.quality {
+            let sub = format!("{src}  ·  {}  ·  {} fps  ·  {}", encoder_label(&stats.info.encoder), stats.info.fps.max(s.fps.min(stats.info.fps.max(1))), match s.quality {
                 crate::settings::Quality::Low => "Low",
                 crate::settings::Quality::Balanced => "Balanced",
                 crate::settings::Quality::High => "High",
                 crate::settings::Quality::Ultra => "Ultra",
             });
-            pt.text(right.min + vec2(0.0, 40.0), Align2::LEFT_CENTER, sub, body(14.0), p.muted);
-            let (state, col) = match &stats.state {
-                State::Recording => ("Recording", p.good),
+            pt.text(pos2(hdr_icon.right() + 14.0, right.top() + 34.0), Align2::LEFT_CENTER, sub, body(12.5), p.muted);
+
+            // Pause/Resume quick button + refined pulsing status pill
+            let pause_r = Rect::from_min_size(pos2(right.right() - 34.0, right.top() + 6.0), vec2(34.0, 34.0));
+            let pause_resp = ui.interact(pause_r, ui.scope_id().with("live-pause"), Sense::click());
+            let ph = ui.ctx().animate_bool_with_time(pause_resp.id, pause_resp.hovered(), 0.12);
+            pt.rect_filled(pause_r, CornerRadius::same(17), mix(p.panel, p.panel3, ph));
+            pt.rect_stroke(pause_r, CornerRadius::same(17), Stroke::new(1.0, p.line2), StrokeKind::Inside);
+            draw_icon(&pt, if s.paused { Icon::Play } else { Icon::Pause }, pause_r.center(), mix(p.muted, p.text, ph), 0.65);
+            if pause_resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if s.paused { "Resume replay buffer" } else { "Pause replay buffer" }).clicked() {
+                self.core.toggle_pause();
+            }
+
+            let (state_lbl, state_col) = match &stats.state {
+                State::Recording => ("Live", p.good),
                 State::Paused => ("Paused", p.muted),
-                State::WaitingForGame => ("Waiting for a game", p.accent2),
+                State::WaitingForGame => ("Waiting", p.accent2),
                 State::Error(_) => ("Restarting", p.warn),
                 _ => ("Starting", p.accent2),
             };
-            let gs = pt.layout_no_wrap(state.to_string(), semibold(13.5), col);
-            let pr = Rect::from_min_size(pos2(right.right() - gs.size().x - 38.0, right.top() - 2.0), vec2(gs.size().x + 38.0, 32.0));
-            pt.rect_filled(pr, CornerRadius::same(16), alpha(col, 0.13));
-            pt.circle_filled(pos2(pr.left() + 16.0, pr.center().y), 3.5, col);
-            pt.galley(pos2(pr.left() + 26.0, pr.center().y - gs.size().y / 2.0), gs, col);
-            let held = stats.held_secs.min(s.buffer_secs as f32);
-            let ready = format!("{:.0} s", held);
-            let gr = pt.layout_no_wrap(ready, semibold(15.0), p.accent);
-            let rx = pr.left() - 16.0;
-            pt.galley(pos2(rx - gr.size().x, pr.center().y - gr.size().y / 2.0), gr.clone(), p.accent);
-            pt.text(pos2(rx - gr.size().x - 6.0, pr.center().y), Align2::RIGHT_CENTER, "Ready", body(14.0), p.muted);
+            let gs = pt.layout_no_wrap(state_lbl.to_string(), semibold(12.5), if live_rec { p.text } else { p.muted });
+            let pill_w = gs.size().x + 34.0;
+            let pr = Rect::from_min_size(pos2(pause_r.left() - 8.0 - pill_w, right.top() + 6.0), vec2(pill_w, 34.0));
+            pt.rect_filled(pr, CornerRadius::same(17), p.panel);
+            pt.rect_stroke(pr, CornerRadius::same(17), Stroke::new(1.0, p.line2), StrokeKind::Inside);
+            let dc = pos2(pr.left() + 15.0, pr.center().y);
+            if live_rec {
+                let pulse = (t_now * 2.4).sin() * 0.5 + 0.5;
+                pt.circle_filled(dc, 5.2 + pulse * 2.2, alpha(state_col, 0.24 * (1.0 - pulse * 0.5)));
+            }
+            pt.circle_filled(dc, 3.2, state_col);
+            pt.galley(pos2(pr.left() + 25.0, pr.center().y - gs.size().y / 2.0), gs, p.text);
 
-            // ---------------- hero: halftone picture of the selected clip + the live buffer card
-            let lower_h = 194.0;
-            let chart_h = ((right.height() - 66.0 - lower_h - gap * 2.0) * 0.46).clamp(170.0, 250.0);
-            let hero = Rect::from_min_max(pos2(right.left(), right.top() + 66.0), pos2(right.right(), right.bottom() - lower_h - chart_h - gap * 2.0));
+            let held = stats.held_secs.min(s.buffer_secs as f32);
+
+            // ---------------- 2-Column Top Bento: True-Aspect Clip Showcase + Tactile Circular Replay Buffer Gauge
+            let gap = 14.0;
+            let hdr_h = 56.0;
+            let rem_h = (right.height() - hdr_h - gap * 2.0).max(460.0);
+            let top_h = (rem_h * 0.43).clamp(242.0, 316.0);
+            let chart_h = (rem_h * 0.29).clamp(156.0, 210.0);
+            let buf_w = (right.width() * 0.34).clamp(228.0, 278.0);
+            let hero_w = (right.width() - buf_w - gap).max(260.0);
+            let hero = Rect::from_min_size(pos2(right.left(), right.top() + hdr_h), vec2(hero_w, top_h));
+            let buf_card = Rect::from_min_size(pos2(hero.right() + gap, hero.top()), vec2(buf_w, top_h));
             let sel_item = sel_path.as_ref().and_then(|sp| all.iter().find(|c| &c.path == sp)).cloned();
             let sel_meta = sel_item.as_ref().and_then(|c| self.library.meta(c));
-            pt.rect_filled(hero, CornerRadius::same(16), mix(p.panel, p.accent, 0.06));
-            let ppp = ui.ctx().pixels_per_point();
-            let (hw, hh) = (((hero.width() * ppp) as u32).min(1800), ((hero.height() * ppp) as u32).min(900));
-            if let Some(tex) = sel_meta.as_ref().and_then(|m| m.thumb.clone()).and_then(|t| self.halftone(ui.ctx(), &t, hw, hh, 7.0 * ppp.max(1.0))) {
-                let t = ui.input(|i| i.time) as f32;
-                let z = 1.06 + 0.04 * (t * std::f32::consts::TAU / 24.0).sin(); // slow breathing zoom
-                let (uw, uh) = (1.0 / z, 1.0 / z);
-                let cx = 0.5 + (1.0 - uw) * 0.5 * (t * 0.11).sin();
-                let cy = 0.5 + (1.0 - uh) * 0.5 * (t * 0.083).cos();
-                let uv = Rect::from_center_size(pos2(cx, cy), vec2(uw, uh));
-                egui::Image::from_texture((tex, hero.size())).uv(uv).corner_radius(CornerRadius::same(16)).paint_at(ui, hero);
-                let gc = pos2(
-                    hero.center().x + hero.width() * 0.32 * (t * 0.17).sin(),
-                    hero.center().y + hero.height() * 0.22 * (t * 0.13).cos(),
-                );
-                soft_glow(&pt.with_clip_rect(hero.shrink(1.0)), gc, hero.height() * 0.9, p.accent2, 0.13);
-                // darken toward the card in the corner so its text stays readable
-                use egui::epaint::{Mesh, Vertex, WHITE_UV};
-                let mut m = Mesh::default();
-                let (a, b) = (alpha(p.bg, 0.0), alpha(p.bg, 0.75));
-                for (q, c) in [(hero.left_top(), a), (hero.right_top(), a), (hero.right_bottom(), a), (hero.left_bottom(), b)] {
-                    m.vertices.push(Vertex { pos: q, uv: WHITE_UV, color: c });
+
+            // 1) Left Top Bento: Cinematic Clip Preview Showcase (true ~16:10 framing)
+            pt.rect_filled(hero, CornerRadius::same(16), p.panel);
+            match sel_meta.as_ref().and_then(|m| m.thumb.clone()) {
+                Some(thumb_path) => {
+                    pt.rect_filled(hero, CornerRadius::same(16), Color32::from_rgb(10, 10, 12));
+                    let uri = format!("file:///{}", thumb_path.display().to_string().replace('\\', "/"));
+                    let (iw, ih) = (16.0f32, 9.0f32);
+                    let k = (hero.width() / iw).max(hero.height() / ih);
+                    let uv = Rect::from_center_size(pos2(0.5, 0.5), vec2(hero.width() / (iw * k), hero.height() / (ih * k)));
+                    egui::Image::new(uri).uv(uv).corner_radius(CornerRadius::same(16)).paint_at(ui, hero);
                 }
-                m.add_triangle(0, 1, 2);
-                m.add_triangle(0, 2, 3);
-                pt.with_clip_rect(hero).add(egui::Shape::mesh(m));
-            } else {
-                pt.text(hero.center(), Align2::CENTER_CENTER, format!("Your clips show up here. Press {} to save one.", s.clip_key.label()), body(14.0), p.muted);
+                None => {
+                    pt.rect_filled(hero, CornerRadius::same(16), p.panel);
+                    // soft radial accent spotlight safely inside hero bounds
+                    let sc = hero.center() - vec2(0.0, 14.0);
+                    let sr = (hero.width().min(hero.height()) * 0.42).max(40.0);
+                    for (mult, a) in [(1.0f32, 0.045), (0.68, 0.06), (0.4, 0.07)] {
+                        pt.circle_filled(sc, sr * mult, alpha(p.accent, a));
+                    }
+                    draw_icon(&pt, Icon::Clip, sc, p.muted, 1.35);
+                    pt.text(
+                        hero.center() + vec2(0.0, 20.0),
+                        Align2::CENTER_CENTER,
+                        format!("Press {} in any game to save a clip", s.clip_key.label()),
+                        semibold(14.5),
+                        p.text,
+                    );
+                    pt.text(
+                        hero.center() + vec2(0.0, 40.0),
+                        Align2::CENTER_CENTER,
+                        "Your latest clip will appear here",
+                        body(12.5),
+                        p.muted,
+                    );
+                }
             }
-            pt.rect_stroke(hero, CornerRadius::same(16), Stroke::new(1.0, p.line), StrokeKind::Inside);
-            // top-left chip: which clip this is
+
             if let Some(c) = &sel_item {
-                let t = format!("{} · {}", item_title(c, sel_meta.as_ref().and_then(|m| m.game.clone())), library::ago(c.modified));
-                let g = pt.layout_no_wrap(truncate(ui, &t, &body(13.5), hero.width() * 0.5), body(13.5), p.text);
-                let cr = Rect::from_min_size(hero.min + vec2(18.0, 18.0), vec2(g.size().x + 44.0, 34.0));
-                pt.rect_filled(cr, CornerRadius::same(17), alpha(p.bg, 0.82));
-                pt.rect_stroke(cr, CornerRadius::same(17), Stroke::new(1.0, alpha(p.text, 0.08)), StrokeKind::Inside);
-                draw_icon(&pt, Icon::Clip, pos2(cr.left() + 20.0, cr.center().y), p.accent, 0.62);
-                pt.galley(pos2(cr.left() + 34.0, cr.center().y - g.size().y / 2.0), g, p.text);
-                // top-right: play / edit
-                let mut bx = hero.right() - 18.0;
+                let foot_h = 58.0;
+                let foot = Rect::from_min_max(pos2(hero.left(), hero.bottom() - foot_h), hero.max);
+                let preview_r = Rect::from_min_max(hero.min, pos2(hero.right(), foot.top()));
+                let preview_resp = ui.interact(preview_r, ui.scope_id().with("hero-preview"), Sense::click());
+                let hov_a = ui.ctx().animate_bool_with_time(preview_resp.id, preview_resp.hovered(), 0.14);
+
+                // Top-left frosted age pill & top-right duration pill
+                let age_txt = library::ago(c.modified);
+                let g_age = pt.layout_no_wrap(age_txt, semibold(11.5), alpha(Color32::WHITE, 0.92));
+                let age_r = Rect::from_min_size(hero.min + vec2(12.0, 12.0), vec2(g_age.size().x + 22.0, 25.0));
+                pt.rect_filled(age_r, CornerRadius::same(12), alpha(Color32::from_rgb(10, 10, 14), 0.72));
+                pt.rect_stroke(age_r, CornerRadius::same(12), Stroke::new(1.0, alpha(Color32::WHITE, 0.14)), StrokeKind::Inside);
+                pt.galley(age_r.center() - g_age.size() * 0.5, g_age, Color32::WHITE);
+
+                if let Some(d) = sel_meta.as_ref().and_then(|m| m.duration) {
+                    let g_dur = pt.layout_no_wrap(library::fmt_duration(d), mono_bold(11.5), Color32::WHITE);
+                    let dur_r = Rect::from_min_size(pos2(hero.right() - 12.0 - g_dur.size().x - 18.0, hero.top() + 12.0), vec2(g_dur.size().x + 18.0, 25.0));
+                    pt.rect_filled(dur_r, CornerRadius::same(12), alpha(Color32::from_rgb(10, 10, 14), 0.72));
+                    pt.rect_stroke(dur_r, CornerRadius::same(12), Stroke::new(1.0, alpha(Color32::WHITE, 0.14)), StrokeKind::Inside);
+                    pt.galley(dur_r.center() - g_dur.size() * 0.5, g_dur, Color32::WHITE);
+                }
+
+                // Smooth animated center play indicator on hover
+                if hov_a > 0.01 {
+                    let cc = preview_r.center() + vec2(0.0, 6.0);
+                    let rr = 22.0 + 4.0 * hov_a;
+                    pt.circle_filled(cc, rr, alpha(Color32::from_rgb(10, 10, 14), 0.64 * hov_a));
+                    pt.circle_stroke(cc, rr, Stroke::new(1.2, alpha(Color32::WHITE, 0.30 * hov_a)));
+                    pt.add(egui::Shape::convex_polygon(vec![cc + vec2(-5.0, -8.0), cc + vec2(9.5, 0.0), cc + vec2(-5.0, 8.0)], alpha(Color32::WHITE, hov_a), Stroke::NONE));
+                }
+
+                // Soft feathered translucent glass footer (clean rounded bottom corners, zero hard cut)
+                let feather_h = 26.0;
+                for i in 0..5 {
+                    let frac = (i as f32 + 1.0) / 5.0;
+                    let y0 = foot.top() - feather_h * (1.0 - i as f32 / 5.0);
+                    let y1 = foot.top() - feather_h * (1.0 - (i as f32 + 1.0) / 5.0);
+                    pt.rect_filled(
+                        Rect::from_min_max(pos2(hero.left() + 1.0, y0), pos2(hero.right() - 1.0, y1)),
+                        CornerRadius::ZERO,
+                        alpha(Color32::from_rgb(10, 10, 14), 0.56 * frac * frac),
+                    );
+                }
+                pt.rect_filled(foot, CornerRadius { nw: 0, ne: 0, sw: 16, se: 16 }, alpha(Color32::from_rgb(10, 10, 14), 0.80));
+
+                // Footer left: clip title + size
+                let clip_title = item_title(c, sel_meta.as_ref().and_then(|m| m.game.clone()));
+                let max_tw = (foot.width() - 186.0).max(90.0);
+                pt.text(pos2(foot.left() + 16.0, foot.center().y - 9.0), Align2::LEFT_CENTER, truncate(ui, &clip_title, &semibold(15.0), max_tw), semibold(15.0), Color32::WHITE);
+                pt.text(pos2(foot.left() + 16.0, foot.center().y + 11.0), Align2::LEFT_CENTER, sys::human_bytes(c.bytes), body(12.0), alpha(Color32::WHITE, 0.64));
+
+                // Footer right: crisp Play & Edit pill buttons
+                let mut bx = foot.right() - 14.0;
                 for (k, label) in [(1, "Edit"), (0, "Play")] {
-                    let gl = pt.layout_no_wrap(label.to_string(), semibold(13.5), p.text);
-                    let br = Rect::from_min_size(pos2(bx - gl.size().x - 30.0, hero.top() + 18.0), vec2(gl.size().x + 30.0, 34.0));
+                    let is_play = k == 0;
+                    let fg_play = crate::theme::on(p.accent);
+                    let text_col = if is_play { fg_play } else { Color32::WHITE };
+                    let gl = pt.layout_no_wrap(label.to_string(), semibold(13.0), text_col);
+                    let extra = if is_play { 40.0 } else { 26.0 };
+                    let br = Rect::from_min_size(pos2(bx - gl.size().x - extra, foot.center().y - 16.0), vec2(gl.size().x + extra, 32.0));
                     bx = br.left() - 8.0;
                     let resp = ui.interact(br, ui.scope_id().with(("hero-btn", k)), Sense::click());
-                    let primary = k == 0;
-                    pt.rect_filled(br, CornerRadius::same(17), if primary { if resp.hovered() { Color32::WHITE } else { p.text } } else { alpha(p.bg, if resp.hovered() { 0.95 } else { 0.82 }) });
-                    pt.text(br.center(), Align2::CENTER_CENTER, label, semibold(13.5), if primary { p.bg } else { p.text });
+                    let bh = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+                    if is_play {
+                        let fill = mix(p.accent, Color32::WHITE, bh * 0.16);
+                        let fg = crate::theme::on(fill);
+                        pt.rect_filled(br, CornerRadius::same(16), fill);
+                        let ic = pos2(br.left() + 16.0, br.center().y);
+                        pt.add(egui::Shape::convex_polygon(vec![ic + vec2(-3.0, -4.5), ic + vec2(5.0, 0.0), ic + vec2(-3.0, 4.5)], fg, Stroke::NONE));
+                        pt.galley_with_override_text_color(pos2(br.left() + 27.0, br.center().y - gl.size().y / 2.0), gl, fg);
+                    } else {
+                        pt.rect_filled(br, CornerRadius::same(16), alpha(Color32::WHITE, 0.10 + bh * 0.10));
+                        pt.rect_stroke(br, CornerRadius::same(16), Stroke::new(1.0, alpha(Color32::WHITE, 0.16 + bh * 0.12)), StrokeKind::Inside);
+                        pt.text(br.center(), Align2::CENTER_CENTER, label, semibold(13.0), Color32::WHITE);
+                    }
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        if primary {
+                        if is_play {
                             self.view_req = Some(c.path.clone());
                         } else {
                             self.open_editor(&c.path);
                         }
                     }
                 }
+                if preview_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.view_req = Some(c.path.clone());
+                }
             }
-            // floating card: the live replay buffer (like "Usable light 19:08 – 19:47")
+            pt.rect_stroke(hero, CornerRadius::same(16), Stroke::new(1.0, p.line), StrokeKind::Inside);
+
+            // 2) Right Top Bento: Tactile Circular Replay Buffer Gauge Card
+            pt.rect_filled(buf_card, CornerRadius::same(16), p.panel);
+            pt.rect_stroke(buf_card, CornerRadius::same(16), Stroke::new(1.0, p.line), StrokeKind::Inside);
             {
-                let cw = 300.0f32.min(hero.width() - 36.0);
-                let cr = Rect::from_min_size(pos2(hero.left() + 18.0, hero.bottom() - 18.0 - 128.0), vec2(cw, 128.0));
-                if cr.top() > hero.top() + 60.0 {
-                    pt.rect_filled(cr, CornerRadius::same(14), alpha(p.panel, 0.94));
-                    pt.rect_stroke(cr, CornerRadius::same(14), Stroke::new(1.0, p.line2), StrokeKind::Inside);
-                    pt.text(cr.min + vec2(18.0, 26.0), Align2::LEFT_CENTER, "Replay buffer", body(14.0), p.muted);
-                    let lg = pt.layout_no_wrap("Live".to_string(), semibold(12.5), p.accent);
-                    let lr = Rect::from_min_size(pos2(cr.right() - lg.size().x - 40.0, cr.top() + 12.0), vec2(lg.size().x + 28.0, 26.0));
-                    pt.rect_filled(lr, CornerRadius::same(13), alpha(p.accent, 0.14));
-                    let t = ui.input(|i| i.time) as f32;
-                    pt.circle_filled(pos2(lr.left() + 12.0, lr.center().y), 3.0, alpha(p.accent, 0.55 + 0.45 * (t * 3.0).sin().abs()));
-                    pt.galley(pos2(lr.left() + 20.0, lr.center().y - lg.size().y / 2.0), lg, p.accent);
-                    let held_a = ui.ctx().animate_value_with_time(ui.scope_id().with("hero-held"), held, 0.35);
-                    let fmt = |v: f32| format!("{}:{:02}", (v as u32) / 60, (v as u32) % 60);
-                    // "0:30 / 0:30": what's ready of the buffer length (the dash read like a time range)
-                    let g1 = pt.layout_no_wrap(fmt(held_a), semibold(34.0), p.text);
-                    let g2 = pt.layout_no_wrap(format!(" / {}", fmt(s.buffer_secs as f32)), semibold(22.0), p.muted);
-                    let w1 = g1.size().x;
-                    let base = cr.top() + 70.0;
-                    pt.galley(pos2(cr.left() + 18.0, base - g1.size().y / 2.0), g1.clone(), p.text);
-                    pt.galley(pos2(cr.left() + 18.0 + w1, base - g2.size().y / 2.0 + 5.0), g2, p.muted);
-                    let sub = format!("Press {} to keep it · {} in memory", s.clip_key.label(), sys::human_bytes(stats.bytes));
-                    pt.text(cr.min + vec2(18.0, 106.0), Align2::LEFT_CENTER, truncate(ui, &sub, &body(13.0), cw - 36.0), body(13.0), p.muted);
+                let held_a = ui.ctx().animate_value_with_time(ui.scope_id().with("hero-held"), held, 0.35);
+                let frac = (held_a / s.buffer_secs.max(1) as f32).clamp(0.0, 1.0);
+                let fmt = |v: f32| format!("{}:{:02}", (v as u32) / 60, (v as u32) % 60);
+
+                // Card header: title + hotkey keycap badge
+                pt.text(buf_card.min + vec2(18.0, 22.0), Align2::LEFT_CENTER, "Replay buffer", semibold(14.0), p.text);
+                let klabel = s.clip_key.label();
+                let kg = pt.layout_no_wrap(klabel, semibold(11.0), p.muted);
+                let kr = Rect::from_min_size(pos2(buf_card.right() - 16.0 - kg.size().x - 14.0, buf_card.top() + 11.0), vec2(kg.size().x + 14.0, 22.0));
+                pt.rect_filled(kr, CornerRadius::same(6), p.panel2);
+                pt.rect_stroke(kr, CornerRadius::same(6), Stroke::new(1.0, p.line2), StrokeKind::Inside);
+                pt.galley(kr.center() - kg.size() * 0.5, kg, p.muted);
+
+                // Circular arc gauge centerpiece
+                let ring_r = ((buf_card.height() - 134.0) * 0.5).clamp(44.0, 62.0);
+                let ring_c = pos2(buf_card.center().x, buf_card.top() + 44.0 + ring_r + 4.0);
+                // Soft ambient radial glow safely inside card
+                pt.circle_filled(ring_c, ring_r + 10.0, alpha(p.accent, 0.055));
+                // Base ring track
+                pt.circle_stroke(ring_c, ring_r, Stroke::new(7.0, p.panel3));
+                // Active glowing sweep arc starting at 12 o'clock (-PI/2)
+                if frac > 0.005 {
+                    let steps = (frac * 56.0).ceil().max(4.0) as usize;
+                    let a0 = -std::f32::consts::FRAC_PI_2;
+                    let sweep = frac * std::f32::consts::TAU;
+                    let pts_arc: Vec<Pos2> = (0..=steps)
+                        .map(|i| {
+                            let a = a0 + sweep * (i as f32 / steps as f32);
+                            ring_c + vec2(a.cos() * ring_r, a.sin() * ring_r)
+                        })
+                        .collect();
+                    pt.add(egui::Shape::line(pts_arc.clone(), Stroke::new(12.0, alpha(p.accent, 0.16))));
+                    pt.add(egui::Shape::line(pts_arc.clone(), Stroke::new(7.0, p.accent)));
+                    // Crisp rounded start & end caps
+                    pt.circle_filled(pts_arc[0], 3.5, p.accent);
+                    let tip = *pts_arc.last().unwrap();
+                    pt.circle_filled(tip, 4.2, mix(p.accent, Color32::WHITE, 0.35));
+                }
+                // Center readout inside the ring
+                pt.text(ring_c + vec2(0.0, -7.0), Align2::CENTER_CENTER, fmt(held_a), display(25.0), p.text);
+                pt.text(ring_c + vec2(0.0, 14.0), Align2::CENTER_CENTER, format!("of {}", fmt(s.buffer_secs as f32)), body(11.5), p.muted);
+
+                // Subtle RAM readout right beneath the ring
+                let ram_y = ring_c.y + ring_r + 18.0;
+                pt.text(pos2(buf_card.center().x, ram_y), Align2::CENTER_CENTER, format!("{} in RAM", sys::human_bytes(stats.bytes)), body(11.5), p.muted);
+
+                // Bottom full-width quick duration selector (15s / 30s / 1m / 2m)
+                let opts: [(u32, &str); 4] = [(15, "15s"), (30, "30s"), (60, "1m"), (120, "2m")];
+                let gr = Rect::from_min_max(pos2(buf_card.left() + 14.0, buf_card.bottom() - 46.0), pos2(buf_card.right() - 14.0, buf_card.bottom() - 14.0));
+                let cell = (gr.width() - 6.0) / 4.0;
+                pt.rect_filled(gr, CornerRadius::same(10), p.bg2);
+                pt.rect_stroke(gr, CornerRadius::same(10), Stroke::new(1.0, p.line), StrokeKind::Inside);
+                if let Some(idx) = opts.iter().position(|o| o.0 == s.buffer_secs) {
+                    let sel_a = ui.ctx().animate_value_with_time(ui.scope_id().with("dock-buf-sel"), idx as f32, 0.14);
+                    let sr = Rect::from_min_size(pos2(gr.left() + 3.0 + sel_a * cell, gr.top() + 3.0), vec2(cell, gr.height() - 6.0));
+                    pt.rect_filled(sr, CornerRadius::same(7), p.accent);
+                }
+                for (i, (v, label)) in opts.iter().enumerate() {
+                    let cr = Rect::from_min_size(pos2(gr.left() + 3.0 + i as f32 * cell, gr.top() + 3.0), vec2(cell, gr.height() - 6.0));
+                    let resp = ui.interact(cr, ui.scope_id().with(("dock-buf", i)), Sense::click());
+                    let is_on = s.buffer_secs == *v;
+                    pt.text(cr.center(), Align2::CENTER_CENTER, *label, if is_on { semibold(12.0) } else { body(12.0) }, if is_on { crate::theme::on(p.accent) } else if resp.hovered() { p.text } else { p.muted });
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Replay buffer length").clicked() && !is_on {
+                        let mut ns = s.clone();
+                        ns.buffer_secs = *v;
+                        self.core.apply(ns);
+                    }
                 }
             }
 
-            // ---------------- bitrate bars
+            // ---------------- middle: luminous bitrate stream graph
             let chart = Rect::from_min_size(pos2(right.left(), hero.bottom() + gap), vec2(right.width(), chart_h));
-            card(&pt, chart);
-            self.bitrate_bars(ui, chart, stats, s);
+            pt.rect_filled(chart, CornerRadius::same(16), p.panel);
+            pt.rect_stroke(chart, CornerRadius::same(16), Stroke::new(1.0, p.line), StrokeKind::Inside);
+            crate::prof::time("bitrate", || self.bitrate_bars(ui, chart, stats, s));
 
-            // ---------------- bottom row: clips this week + info
+            // ---------------- bottom row: weekly activity + capture telemetry
             let low = Rect::from_min_max(pos2(right.left(), chart.bottom() + gap), right.max);
-            let week = Rect::from_min_size(low.min, vec2(low.width() * 0.56 - gap / 2.0, low.height()));
+            let week = Rect::from_min_size(low.min, vec2(low.width() * 0.54 - gap * 0.5, low.height()));
             let info = Rect::from_min_max(pos2(week.right() + gap, low.top()), low.max);
-            card(&pt, week);
-            card(&pt, info);
-            self.week_chart(ui, week, &all);
+            pt.rect_filled(week, CornerRadius::same(16), p.panel);
+            pt.rect_stroke(week, CornerRadius::same(16), Stroke::new(1.0, p.line), StrokeKind::Inside);
+            pt.rect_filled(info, CornerRadius::same(16), p.panel);
+            pt.rect_stroke(info, CornerRadius::same(16), Stroke::new(1.0, p.line), StrokeKind::Inside);
+            crate::prof::time("week", || self.week_chart(ui, week, &all));
             self.info_rows(ui, info, stats);
         }
 
-        /// Replay buffer bitrate as rounded bars, one per second (grouped when the buffer is long);
-        /// the newest seconds in the accent, the peak marked with a pill.
+        /// Live stream bitrate over the buffer's span: luminous Catmull-Rom curve with soft glow fill.
         fn bitrate_bars(&self, ui: &mut Ui, r: Rect, stats: &Stats, s: &Settings) {
+            use egui::epaint::{Mesh, Vertex, WHITE_UV};
             let p = pal();
             let pt = ui.painter().clone();
-            pt.text(r.min + vec2(20.0, 28.0), Align2::LEFT_CENTER, "Replay buffer", semibold(16.0), p.text);
-            let tw = pt.layout_no_wrap("Replay buffer".to_string(), semibold(16.0), p.text).size().x;
-            pt.text(pos2(r.left() + 30.0 + tw, r.top() + 29.0), Align2::LEFT_CENTER, "bitrate per second", body(13.5), p.muted);
-            // legend
-            let mut lx = r.right() - 20.0;
-            for (label, c) in [("Older", p.panel3), ("Newest", p.accent)] {
-                let g = pt.layout_no_wrap(label.to_string(), body(13.0), p.muted);
-                lx -= g.size().x;
-                pt.galley(pos2(lx, r.top() + 28.0 - g.size().y / 2.0), g, p.muted);
-                lx -= 16.0;
-                pt.rect_filled(Rect::from_center_size(pos2(lx + 5.0, r.top() + 28.0), vec2(9.0, 9.0)), CornerRadius::same(2), c);
-                lx -= 18.0;
-            }
-            let span = s.buffer_secs as f32;
+            pt.text(r.min + vec2(20.0, 26.0), Align2::LEFT_CENTER, "Bitrate", semibold(15.0), p.text);
+            let tw = pt.layout_no_wrap("Bitrate".to_string(), semibold(15.0), p.text).size().x;
+            pt.text(pos2(r.left() + 30.0 + tw, r.top() + 27.0), Align2::LEFT_CENTER, "live stream", body(12.5), p.dim);
+            let span = s.buffer_secs.max(1) as f32;
             let sc = stats.since_chunk;
-            let data: Vec<(f32, f32)> = stats
+            // one point per keyframe chunk, at the middle of the time it covers: (seconds ago, kb/s)
+            let pts: Vec<(f32, f32)> = stats
                 .chunks
                 .windows(2)
                 .map(|w| {
                     let dur = (w[0].0 - w[1].0).max(0.2);
-                    (w[1].0 + sc, w[0].1 as f32 * 8.0 / 1000.0 / dur)
+                    ((w[0].0 + w[1].0) / 2.0 + sc, w[0].1 as f32 * 8.0 / 1000.0 / dur)
                 })
-                .filter(|c| c.0 <= span)
+                .filter(|c| c.0 <= span + 1.0)
                 .collect();
-            let plot = Rect::from_min_max(pos2(r.left() + 20.0, r.top() + 62.0), pos2(r.right() - 58.0, r.bottom() - 34.0));
-            // one bar per buffered second, placed by its real age, so the whole chart glides left
-            let slot = plot.width() / span.max(1.0);
-            let bw = (slot * 0.64).clamp(2.0, 22.0);
-            let peak = data.iter().map(|d| d.1).fold(0.0f32, f32::max).max(1000.0);
-            let ymax = ui.ctx().animate_value_with_time(ui.scope_id().with("bb-ymax"), peak * 1.15, 0.6);
-            for frac in [1.0f32, 0.5] {
+            // header: now and average
+            let now_v = pts.last().map(|p| p.1).unwrap_or(0.0);
+            let avg_v = if pts.is_empty() { 0.0 } else { pts.iter().map(|p| p.1).sum::<f32>() / pts.len() as f32 };
+            let now_a = ui.ctx().animate_value_with_time(ui.scope_id().with("bb-now"), now_v, 0.4);
+            let mut hx = r.right() - 20.0;
+            for (label, v, c) in [("avg", avg_v, p.muted), ("now", now_a, p.accent)] {
+                let val = pt.layout_no_wrap(format!("{:.1} Mb/s", v / 1000.0), semibold(14.0), if label == "now" { p.text } else { p.muted });
+                hx -= val.size().x;
+                pt.galley(pos2(hx, r.top() + 28.0 - val.size().y / 2.0), val, p.text);
+                let lab = pt.layout_no_wrap(label.to_string(), body(12.5), p.dim);
+                hx -= lab.size().x + 6.0;
+                pt.galley(pos2(hx, r.top() + 28.0 - lab.size().y / 2.0), lab, p.dim);
+                hx -= 14.0;
+                pt.circle_filled(pos2(hx + 4.0, r.top() + 28.0), 3.5, c);
+                hx -= 18.0;
+            }
+            let plot = Rect::from_min_max(pos2(r.left() + 20.0, r.top() + 58.0), pos2(r.right() - 58.0, r.bottom() - 34.0));
+            let peak = pts.iter().map(|d| d.1).fold(0.0f32, f32::max).max(1000.0);
+            let ymax = ui.ctx().animate_value_with_time(ui.scope_id().with("bb-ymax"), peak * 1.2, 0.6);
+            for frac in [1.0f32, 0.66, 0.33] {
                 let y = plot.bottom() - frac * plot.height();
-                dashed(&pt, pos2(plot.left(), y), pos2(plot.right(), y), 3.0, 6.0, Stroke::new(1.0, alpha(p.line2, 0.7)));
-                pt.text(pos2(r.right() - 20.0, y), Align2::RIGHT_CENTER, format!("{:.0}", ymax * frac / 1000.0), body(12.5), p.muted);
+                dashed(&pt, pos2(plot.left(), y), pos2(plot.right(), y), 3.0, 6.0, Stroke::new(1.0, alpha(p.line2, 0.6)));
+                pt.text(pos2(r.right() - 20.0, y), Align2::RIGHT_CENTER, format!("{:.0}", ymax * frac / 1000.0), body(12.0), p.muted);
             }
             pt.line_segment([pos2(plot.left(), plot.bottom() + 0.5), pos2(plot.right(), plot.bottom() + 0.5)], Stroke::new(1.0, p.line2));
             pt.text(pos2(r.right() - 20.0, plot.bottom() + 1.0), Align2::RIGHT_CENTER, "Mb/s", body(11.5), p.dim);
-            let clip = pt.with_clip_rect(Rect::from_min_max(pos2(plot.left() - 1.0, r.top()), pos2(plot.right() + 1.0, plot.bottom())));
-            let hover = ui.ctx().pointer_hover_pos().filter(|h| plot.expand2(vec2(0.0, 16.0)).contains(*h));
-            let mut hovered: Option<(Rect, f32, f32)> = None;
-            let mut peak_bar: Option<(Pos2, f32)> = None;
-            for &(ago, kbps) in &data {
-                // the bar sits on the second it covers: [ago, ago + 1 s) back from now
-                let cx = plot.right() - ((ago + 0.5) / span) * plot.width();
-                let h = ((kbps / ymax).clamp(0.0, 1.0) * plot.height()).max(4.0);
-                let br = Rect::from_min_max(pos2(cx - bw / 2.0, plot.bottom() - h), pos2(cx + bw / 2.0, plot.bottom()));
-                let newest = ago < span * 0.2;
-                let rad = (bw / 2.0).min(6.0) as u8;
-                if newest {
-                    // vertical gradient: light at the top, accent at the base
-                    use egui::epaint::{Mesh, Vertex, WHITE_UV};
-                    clip.rect_filled(br, CornerRadius::same(rad), p.accent);
-                    let mut m = Mesh::default();
-                    let (top_c, bot_c) = (alpha(p.accent2, 0.55), alpha(p.accent2, 0.0));
-                    let inner = br.shrink2(vec2(0.0, (rad as f32).min(br.height() / 2.0)));
-                    for (q, c) in [(inner.left_top(), top_c), (inner.right_top(), top_c), (inner.right_bottom(), bot_c), (inner.left_bottom(), bot_c)] {
-                        m.vertices.push(Vertex { pos: q, uv: WHITE_UV, color: c });
-                    }
-                    m.add_triangle(0, 1, 2);
-                    m.add_triangle(0, 2, 3);
-                    clip.add(egui::Shape::mesh(m));
-                } else {
-                    clip.rect_filled(br, CornerRadius::same(rad), p.panel3);
-                }
-                if hover.is_some_and(|h| (h.x - cx).abs() <= slot / 2.0) {
-                    hovered = Some((br, kbps, ago));
-                }
-                if peak_bar.is_none_or(|(_, pv)| kbps > pv) {
-                    peak_bar = Some((br.center_top(), kbps));
-                }
-            }
-            if data.is_empty() {
+            let to_x = |ago: f32| plot.right() - (ago / span) * plot.width();
+            let to_y = |v: f32| plot.bottom() - (v / ymax).clamp(0.0, 1.0) * plot.height();
+            let clip = pt.with_clip_rect(Rect::from_min_max(pos2(plot.left(), r.top()), pos2(plot.right() + 10.0, plot.bottom() + 1.0)));
+            if pts.len() < 2 {
                 pt.text(plot.center(), Align2::CENTER_CENTER, "Warming up…", body(13.5), p.dim);
-            }
-            let (mark, val, what) = match hovered {
-                Some((br, v, ago)) => {
-                    clip.rect_stroke(br.expand(1.5), CornerRadius::same(7), Stroke::new(1.5, p.text), StrokeKind::Outside);
-                    (Some(br.center_top()), v, format!("{:.1} Mb/s · {:.0} s ago", v / 1000.0, ago))
+            } else {
+                // smooth curve through the points (Catmull-Rom), oldest first
+                let raw: Vec<Pos2> = pts.iter().map(|&(a, v)| pos2(to_x(a), to_y(v))).collect();
+                let mut curve: Vec<Pos2> = Vec::with_capacity(raw.len() * 6);
+                for i in 0..raw.len() - 1 {
+                    let p0 = raw[i.saturating_sub(1)];
+                    let (p1, p2) = (raw[i], raw[i + 1]);
+                    let p3 = raw[(i + 2).min(raw.len() - 1)];
+                    for k in 0..6 {
+                        let t = k as f32 / 6.0;
+                        let (t2, t3) = (t * t, t * t * t);
+                        let q = |a: f32, b: f32, c: f32, d: f32| 0.5 * (2.0 * b + (-a + c) * t + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2 + (-a + 3.0 * b - 3.0 * c + d) * t3);
+                        let y = q(p0.y, p1.y, p2.y, p3.y).clamp(plot.top(), plot.bottom());
+                        curve.push(pos2(q(p0.x, p1.x, p2.x, p3.x), y));
+                    }
                 }
-                None => (peak_bar.map(|b| b.0), peak_bar.map(|b| b.1).unwrap_or(0.0), format!("peak {:.0} Mb/s", peak_bar.map(|b| b.1).unwrap_or(0.0) / 1000.0)),
-            };
-            let _ = val;
-            if let Some(top) = mark {
-                let g = pt.layout_no_wrap(what, semibold(12.5), p.bg);
-                let pr = Rect::from_center_size(pos2(top.x, (top.y - 22.0).max(r.top() + 52.0)), g.size() + vec2(20.0, 10.0));
-                let pr = pr.translate(vec2((plot.left() - pr.left()).max(0.0) + (plot.right() - pr.right()).min(0.0), 0.0));
-                pt.line_segment([pos2(top.x, pr.bottom()), pos2(top.x, top.y - 2.0)], Stroke::new(1.0, alpha(p.text, 0.5)));
-                pt.rect_filled(pr, CornerRadius::same((pr.height() / 2.0) as u8), p.text);
-                pt.galley(pr.center() - g.size() / 2.0, g, p.bg);
+                curve.push(*raw.last().unwrap());
+                // soft fill under the line: the accent fading to nothing at the base
+                let mut m = Mesh::default();
+                let top_c = alpha(p.accent, 0.30);
+                let bot_c = alpha(p.accent, 0.0);
+                for q in &curve {
+                    let i = m.vertices.len() as u32;
+                    m.vertices.push(Vertex { pos: *q, uv: WHITE_UV, color: top_c });
+                    m.vertices.push(Vertex { pos: pos2(q.x, plot.bottom()), uv: WHITE_UV, color: bot_c });
+                    if i >= 2 {
+                        m.add_triangle(i - 2, i - 1, i);
+                        m.add_triangle(i - 1, i + 1, i);
+                    }
+                }
+                clip.add(egui::Shape::mesh(m));
+                clip.add(egui::Shape::line(curve.clone(), Stroke::new(5.0, alpha(p.accent, 0.16))));
+                clip.add(egui::Shape::line(curve.clone(), Stroke::new(2.2, p.accent)));
+                // the live end: a pulsing dot
+                let end = *curve.last().unwrap();
+                let t = ui.input(|i| i.time) as f32;
+                let pulse = (t * 2.2).sin() * 0.5 + 0.5;
+                clip.circle_filled(end, 5.0 + pulse * 4.0, alpha(p.accent, 0.25 * (1.0 - pulse)));
+                clip.circle_filled(end, 4.0, p.accent);
+                clip.circle_filled(end, 1.8, p.bg);
+                // hover: crosshair, dot and value
+                let hover = ui.ctx().pointer_hover_pos().filter(|h| plot.expand2(vec2(0.0, 12.0)).contains(*h));
+                if let Some(h) = hover {
+                    if let Some(q) = curve.iter().min_by(|a, b| (a.x - h.x).abs().total_cmp(&(b.x - h.x).abs())).copied() {
+                        let ago = ((plot.right() - q.x) / plot.width() * span).max(0.0);
+                        let v = (plot.bottom() - q.y) / plot.height() * ymax;
+                        dashed(&pt, pos2(q.x, plot.top()), pos2(q.x, plot.bottom()), 2.0, 4.0, Stroke::new(1.0, alpha(p.text, 0.45)));
+                        pt.circle_filled(q, 5.0, p.bg);
+                        pt.circle_stroke(q, 5.0, Stroke::new(2.0, p.accent));
+                        let txt = if ago < 0.6 { format!("{:.1} Mb/s · now", v / 1000.0) } else { format!("{:.1} Mb/s · {:.0} s ago", v / 1000.0, ago) };
+                        let g = pt.layout_no_wrap(txt, semibold(12.5), p.bg);
+                        let mut pr = Rect::from_center_size(pos2(q.x, (q.y - 24.0).max(plot.top() + 2.0)), g.size() + vec2(18.0, 10.0));
+                        pr = pr.translate(vec2((plot.left() - pr.left()).max(0.0) + (plot.right() - pr.right()).min(0.0), 0.0));
+                        pt.rect_filled(pr, CornerRadius::same((pr.height() / 2.0) as u8), p.text);
+                        pt.galley(pr.center() - g.size() / 2.0, g, p.bg);
+                    }
+                }
+                if ui.input(|i| i.viewport().focused).unwrap_or(true) {
+                    ui.ctx().request_repaint();
+                } else {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(66));
+                }
             }
             // time axis
             let marks = if span <= 15.0 { 3 } else { 4 };
@@ -8623,14 +11378,13 @@ mod ui {
             }
         }
 
-        /// Clips saved per day over the last 7 days; the best day in the accent.
+        /// Clips saved per day over the last 7 days; hoverable rounded bars with peak accent highlight.
         fn week_chart(&self, ui: &mut Ui, r: Rect, clips: &[library::Item]) {
             let p = pal();
             let pt = ui.painter().clone();
-            pt.text(r.min + vec2(20.0, 28.0), Align2::LEFT_CENTER, "Clips this week", semibold(16.0), p.text);
-            // local day boundaries (from the clock's local time vs UTC)
+            pt.text(r.min + vec2(18.0, 24.0), Align2::LEFT_CENTER, "Clips this week", semibold(15.0), p.text);
             let now = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-            let ts = sys::timestamp(); // YYYY-MM-DD_HH-MM-SS, local
+            let ts = sys::timestamp();
             let local_sec = ts.get(11..13).and_then(|h| h.parse::<i64>().ok()).unwrap_or(0) * 3600 + ts.get(14..16).and_then(|m| m.parse::<i64>().ok()).unwrap_or(0) * 60;
             let utc_sec = now.rem_euclid(86_400);
             let mut off = local_sec - utc_sec;
@@ -8655,26 +11409,39 @@ mod ui {
                 let day = today - (6 - i as i64);
                 D[((day + 4).rem_euclid(7)) as usize]
             };
-            pt.text(pos2(r.right() - 20.0, r.top() + 28.0), Align2::RIGHT_CENTER, if total == 0 { "none yet".to_string() } else { format!("{} is best", best_name(best)) }, body(13.5), p.muted);
-            let plot = Rect::from_min_max(pos2(r.left() + 20.0, r.top() + 58.0), pos2(r.right() - 20.0, r.bottom() - 34.0));
+            let right_lbl = if total == 0 { "No clips yet".to_string() } else { format!("{total} total  ·  {} peak", best_name(best)) };
+            pt.text(pos2(r.right() - 18.0, r.top() + 24.0), Align2::RIGHT_CENTER, right_lbl, body(12.0), p.muted);
+            let plot = Rect::from_min_max(pos2(r.left() + 18.0, r.top() + 52.0), pos2(r.right() - 18.0, r.bottom() - 32.0));
             let maxc = counts.iter().copied().max().unwrap_or(0).max(1) as f32;
             let slot = plot.width() / 7.0;
-            let bw = (slot * 0.78).min(64.0);
+            let bw = (slot * 0.68).clamp(18.0, 44.0);
             for i in 0..7 {
                 let cx = plot.left() + slot * (i as f32 + 0.5);
+                let col_r = Rect::from_min_max(pos2(cx - slot * 0.45, plot.top()), pos2(cx + slot * 0.45, plot.bottom() + 24.0));
+                let resp = ui.interact(col_r, ui.scope_id().with(("wk-hov", i)), Sense::hover());
+                let hv = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
                 let frac = counts[i] as f32 / maxc;
-                let h = (frac * (plot.height() - 22.0)).max(14.0);
-                let h = ui.ctx().animate_value_with_time(ui.scope_id().with(("wk", i)), h, 0.4);
-                let br = Rect::from_min_max(pos2(cx - bw / 2.0, plot.bottom() - h), pos2(cx + bw / 2.0, plot.bottom()));
+                let target_h = if counts[i] == 0 { 6.0 } else { (frac * (plot.height() - 20.0)).max(14.0) };
+                let h = ui.ctx().animate_value_with_time(ui.scope_id().with(("wk", i)), target_h, 0.35);
+                let br = Rect::from_min_max(pos2(cx - bw * 0.5, plot.bottom() - h), pos2(cx + bw * 0.5, plot.bottom()));
                 let is_best = i == best && total > 0;
-                pt.rect_filled(br, CornerRadius::same(6), if is_best { p.accent } else { p.panel3 });
-                pt.text(pos2(cx, br.top() - 11.0), Align2::CENTER_CENTER, counts[i].to_string(), semibold(13.5), if is_best { p.accent } else { p.muted });
+                if is_best {
+                    pt.rect_filled(br.expand2(vec2(2.0, 2.0)), CornerRadius::same(8), alpha(p.accent, 0.16 + hv * 0.10));
+                    pt.rect_filled(br, CornerRadius::same(6), mix(p.accent, Color32::WHITE, hv * 0.12));
+                } else {
+                    let fill = mix(p.panel3, mix(p.panel3, p.accent, 0.45), hv);
+                    pt.rect_filled(br, CornerRadius::same(6), fill);
+                }
+                if counts[i] > 0 || hv > 0.1 {
+                    let num_col = if is_best { p.accent } else { mix(p.muted, p.text, hv) };
+                    pt.text(pos2(cx, br.top() - 10.0), Align2::CENTER_CENTER, counts[i].to_string(), semibold(12.5), num_col);
+                }
                 let lab = if i == 6 { "Today".to_string() } else { best_name(i).to_string() };
-                pt.text(pos2(cx, plot.bottom() + 18.0), Align2::CENTER_CENTER, lab, body(13.0), if i == 6 { p.text } else { p.muted });
+                pt.text(pos2(cx, plot.bottom() + 16.0), Align2::CENTER_CENTER, lab, if i == 6 || hv > 0.5 { semibold(12.0) } else { body(12.0) }, if i == 6 || hv > 0.5 { p.text } else { p.muted });
             }
         }
 
-        /// Key / value rows: encoder, CPU, memory, audio (with small live meters).
+        /// Capture telemetry card: encoder, CPU, memory (with inline fill bar), and live audio VU meters.
         fn info_rows(&mut self, ui: &mut Ui, r: Rect, stats: &Stats) {
             let p = pal();
             let pt = ui.painter().clone();
@@ -8682,43 +11449,68 @@ mod ui {
             let mons = sys::monitors();
             let mon = mons.get(s.monitor as usize).copied().unwrap_or(mons[0]);
             let est = s.buffer_bytes(mon.w as u32, mon.h as u32).max(1);
-            let cpu = ui.ctx().animate_value_with_time(ui.scope_id().with("info-cpu"), self.cpu.pct, 0.5);
+            let cpu = ui.ctx().animate_value_with_time(ui.scope_id().with("info-cpu"), self.cpu.pct, 0.45);
             let rows: [(Icon, &str, String); 4] = [
                 (Icon::Chip, "Encoder", format!("{} · {} fps", encoder_label(&stats.info.encoder), stats.info.fps)),
                 (Icon::Cpu, "Capture CPU", format!("{cpu:.1}%")),
-                (Icon::Memory, "Memory", format!("{} of {}", sys::human_bytes(stats.bytes), sys::human_bytes(est))),
+                (Icon::Memory, "Memory", format!("{} / {}", sys::human_bytes(stats.bytes), sys::human_bytes(est))),
                 (Icon::Audio, "Audio", String::new()),
             ];
-            let row_h = (r.height() - 24.0) / rows.len() as f32;
+            let pad_y = 10.0;
+            let row_h = (r.height() - pad_y * 2.0) / rows.len() as f32;
             for (i, (icon, label, value)) in rows.iter().enumerate() {
-                let y = r.top() + 12.0 + row_h * (i as f32 + 0.5);
+                let y = r.top() + pad_y + row_h * (i as f32 + 0.5);
                 if i > 0 {
-                    pt.line_segment([pos2(r.left() + 20.0, y - row_h / 2.0), pos2(r.right() - 20.0, y - row_h / 2.0)], Stroke::new(1.0, p.line));
+                    pt.line_segment([pos2(r.left() + 18.0, y - row_h * 0.5), pos2(r.right() - 18.0, y - row_h * 0.5)], Stroke::new(1.0, alpha(p.line, 0.85)));
                 }
-                draw_icon(&pt, *icon, pos2(r.left() + 30.0, y), p.muted, 0.62);
-                pt.text(pos2(r.left() + 50.0, y), Align2::LEFT_CENTER, *label, body(14.5), p.muted);
+                let ib = Rect::from_center_size(pos2(r.left() + 30.0, y), vec2(26.0, 26.0));
+                pt.rect_filled(ib, CornerRadius::same(7), p.panel2);
+                draw_icon(&pt, *icon, ib.center(), p.muted, 0.56);
+                pt.text(pos2(ib.right() + 10.0, y), Align2::LEFT_CENTER, *label, body(13.5), p.muted);
                 if *label == "Audio" {
-                    // one small live meter per track, newest level, track colors
                     let levels = &stats.info.levels;
                     if levels.is_empty() {
-                        pt.text(pos2(r.right() - 20.0, y), Align2::RIGHT_CENTER, "off", semibold(14.5), p.text);
+                        pt.text(pos2(r.right() - 18.0, y), Align2::RIGHT_CENTER, "Off", semibold(13.5), p.dim);
                     }
                     let n = levels.len().min(6);
                     for k in 0..n {
                         let v = self.levels.get(k).copied().unwrap_or(0.0).max(0.0);
                         let db = if v > 0.001 { 20.0 * v.log10() } else { -60.0 };
                         let f = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-                        let x = r.right() - 20.0 - (n - 1 - k) as f32 * 12.0;
+                        let x = r.right() - 18.0 - (n - 1 - k) as f32 * 11.0;
                         let full_h = 20.0;
-                        pt.rect_filled(Rect::from_min_max(pos2(x - 7.0, y - full_h / 2.0), pos2(x, y + full_h / 2.0)), CornerRadius::same(2), p.panel3);
-                        let h = (f * full_h).max(2.0);
-                        pt.rect_filled(Rect::from_min_max(pos2(x - 7.0, y + full_h / 2.0 - h), pos2(x, y + full_h / 2.0)), CornerRadius::same(2), TRACK_COLORS[k % TRACK_COLORS.len()]);
+                        pt.rect_filled(Rect::from_min_max(pos2(x - 6.0, y - full_h * 0.5), pos2(x, y + full_h * 0.5)), CornerRadius::same(3), p.panel3);
+                        let h = (f * full_h).max(2.5);
+                        pt.rect_filled(Rect::from_min_max(pos2(x - 6.0, y + full_h * 0.5 - h), pos2(x, y + full_h * 0.5)), CornerRadius::same(3), TRACK_COLORS[k % TRACK_COLORS.len()]);
                     }
                 } else {
                     let vc = if *label == "Encoder" && stats.info.encoder == "libx264" { p.warn } else { p.text };
-                    pt.text(pos2(r.right() - 20.0, y), Align2::RIGHT_CENTER, value, semibold(14.5), vc);
+                    pt.text(pos2(r.right() - 18.0, y), Align2::RIGHT_CENTER, value, semibold(13.5), vc);
                 }
             }
+        }
+
+        /// The hero picture as a 128 x 72 brightness grid (cached per clip).
+        fn hero_grid(&mut self, thumb: &std::path::Path) -> Option<(usize, usize, Vec<f32>)> {
+            if self.hero_grid.as_ref().map(|g| g.0.as_path()) != Some(thumb) {
+                let img = image::open(thumb).ok()?.to_rgba8();
+                let (cols, rows) = (128u32, 72u32);
+                // cover 16:9, centered
+                let (sw, sh) = (img.width().max(1) as f32, img.height().max(1) as f32);
+                let k = (cols as f32 / sw).max(rows as f32 / sh);
+                let small = image::imageops::resize(&img, ((sw * k).ceil() as u32).max(cols), ((sh * k).ceil() as u32).max(rows), image::imageops::FilterType::Triangle);
+                let (ox, oy) = ((small.width() - cols) / 2, (small.height() - rows) / 2);
+                let mut v = Vec::with_capacity((cols * rows) as usize);
+                for y in 0..rows {
+                    for x in 0..cols {
+                        let px = small.get_pixel(x + ox, y + oy);
+                        let l = (0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32) / 255.0;
+                        v.push(((l - 0.06) / 0.88).clamp(0.0, 1.0).powf(0.85));
+                    }
+                }
+                self.hero_grid = Some((thumb.to_path_buf(), cols as usize, rows as usize, v));
+            }
+            self.hero_grid.as_ref().map(|g| (g.1, g.2, g.3.clone()))
         }
 
         /// A clip thumbnail redrawn as a halftone dot pattern in the accent color (cached).
@@ -9333,6 +12125,7 @@ mod ui {
             let base = if item.kind == Kind::Clip { s.clips_dir.clone() } else { s.shots_dir.clone() };
             let cats = collections_of(&self.library.categories);
             let mut moved: Option<Result<std::path::PathBuf, String>> = None;
+            let mut post_req: Option<std::path::PathBuf> = None;
             popup.show(|ui| {
                 ui.set_min_width(190.0);
                 if ui.button("Rename…").clicked() {
@@ -9362,6 +12155,14 @@ mod ui {
                     ui.close();
                 }
                 ui.separator();
+                if item.kind == library::Kind::Clip && ui.button("Post to Social").clicked() {
+                    post_req = Some(item.path.clone());
+                    ui.close();
+                }
+                if ui.button("Send to Discord").clicked() {
+                    crate::share::send_to_discord(item.path.clone(), None);
+                    ui.close();
+                }
                 if ui.button("Show in folder").clicked() {
                     sys::reveal(&item.path);
                     ui.close();
@@ -9378,6 +12179,10 @@ mod ui {
                 Some(Ok(_)) => self.library.rescan(&s.clips_dir, &s.shots_dir),
                 Some(Err(e)) => self.core.toast(ToastKind::Error, "Couldn't move", e, None),
                 None => {}
+            }
+            if let Some(path) = post_req {
+                let game = self.library.meta(item).and_then(|m| m.game);
+                self.social.post = Some(crate::social::PostDialog::new(path, game));
             }
         }
 
@@ -9531,6 +12336,7 @@ mod ui {
                         match which {
                             Which::Clip => s.clip_key = k,
                             Which::Shot => s.shot_key = k,
+                            Which::Rec => s.record_key = k,
                         }
                     }
                     self.rebinding = None;
@@ -9632,18 +12438,313 @@ mod ui {
             let p = pal();
             // ---------------- appearance first: it's the fun one
             panel(ui, w, Icon::Palette, "Appearance", "Theme", |ui, w| {
-                let n = ThemeId::ALL.len() as f32;
+                // three rows of five
+                let per_row = 5usize;
+                let n = per_row as f32;
                 let gap = 14.0;
                 let cw = (w - 44.0 - gap * (n - 1.0)) / n;
-                ui.horizontal(|ui| {
-                    ui.add_space(22.0);
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for t in ThemeId::ALL {
-                        if theme_card(ui, t, s.theme == t, cw).clicked() {
-                            s.theme = t;
-                        }
+                for (ri, chunk) in ThemeId::ALL.chunks(per_row).enumerate() {
+                    if ri > 0 {
+                        ui.add_space(gap);
                     }
-                });
+                    ui.horizontal(|ui| {
+                        ui.add_space(22.0);
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for &t in chunk {
+                            if theme_card(ui, t, s.theme == t, cw).clicked() {
+                                s.theme = t;
+                            }
+                        }
+                    });
+                }
+                ui.add_space(20.0);
+
+                // ---------------- Custom Theme Studio with interactive HSV Color Circle
+                if !SETTINGS_COUNTING.with(|c| c.get()) {
+                    let wheel_tex = self.color_wheel.get_or_insert_with(|| build_color_wheel_texture(ui.ctx())).clone();
+                    let box_w = w - 44.0;
+                    let studio_h = 264.0;
+                    ui.horizontal(|ui| {
+                        ui.add_space(22.0);
+                        let (sr, _) = ui.allocate_exact_size(vec2(box_w, studio_h), Sense::hover());
+                        let pt = ui.painter().clone();
+                        pt.rect_filled(sr, CornerRadius::same(14), p.bg2);
+                        pt.rect_stroke(sr, CornerRadius::same(14), Stroke::new(1.0, if s.theme == ThemeId::Custom { alpha(p.accent, 0.42) } else { p.line }), StrokeKind::Inside);
+
+                        // Left: HSV Color Circle inside a subtle soft well
+                        let wheel_d = 184.0;
+                        let wheel_c = pos2(sr.left() + 26.0 + wheel_d * 0.5, sr.center().y);
+                        let wheel_r = Rect::from_center_size(wheel_c, vec2(wheel_d, wheel_d));
+                        let target_rgb = if self.custom_target == 0 { &mut s.custom_theme.accent } else { &mut s.custom_theme.surface };
+                        let (mut h, mut sat, mut val) = rgb_to_hsv(*target_rgb);
+                        if self.custom_target == 1 && val < 0.55 {
+                            val = 0.85;
+                        }
+                        let cur_c = Color32::from_rgb(target_rgb[0], target_rgb[1], target_rgb[2]);
+                        // Soft ambient halo behind the wheel matching the active color
+                        pt.circle_filled(wheel_c, wheel_d * 0.5 + 8.0, alpha(cur_c, 0.06));
+                        let v_tint = (val.clamp(0.22, 1.0) * 255.0).round() as u8;
+                        pt.image(
+                            wheel_tex.id(),
+                            wheel_r,
+                            Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                            Color32::from_rgb(v_tint, v_tint, v_tint),
+                        );
+                        pt.circle_stroke(wheel_c, wheel_d * 0.5, Stroke::new(1.5, alpha(Color32::WHITE, 0.14)));
+
+                        let wresp = ui.interact(wheel_r.expand(6.0), ui.scope_id().with("custom-color-wheel"), Sense::click_and_drag());
+                        let mut edited = false;
+                        if wresp.is_pointer_button_down_on() || wresp.dragged() {
+                            if let Some(pos) = ui.ctx().pointer_interact_pos() {
+                                let d = pos - wheel_c;
+                                let rad = wheel_d * 0.5 - 2.0;
+                                let dist = (d.length() / rad).clamp(0.0, 1.0);
+                                let ang = d.y.atan2(d.x).rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU;
+                                h = ang;
+                                sat = dist;
+                                let new_rgb = hsv_to_rgb(h, sat, val.max(0.28));
+                                if new_rgb != *target_rgb {
+                                    *target_rgb = new_rgb;
+                                    self.custom_hex = format!("#{:02X}{:02X}{:02X}", new_rgb[0], new_rgb[1], new_rgb[2]);
+                                    edited = true;
+                                }
+                            }
+                        }
+                        wresp.on_hover_cursor(egui::CursorIcon::Crosshair);
+
+                        // Handle dot on the wheel
+                        let ang = h * std::f32::consts::TAU;
+                        let rad = (wheel_d * 0.5 - 2.0) * sat;
+                        let knob = wheel_c + vec2(ang.cos() * rad, ang.sin() * rad);
+                        let cur_c = Color32::from_rgb(target_rgb[0], target_rgb[1], target_rgb[2]);
+                        pt.circle_filled(knob, 10.0, alpha(Color32::BLACK, 0.72));
+                        pt.circle_filled(knob, 7.8, Color32::WHITE);
+                        pt.circle_filled(knob, 5.2, cur_c);
+
+                        // Subtle vertical divider between wheel and controls
+                        let div_x = wheel_r.right() + 26.0;
+                        pt.line_segment([pos2(div_x, sr.top() + 18.0), pos2(div_x, sr.bottom() - 18.0)], Stroke::new(1.0, p.line));
+
+                        // Right: controls laid out explicitly TOP-DOWN (never inherits horizontal!)
+                        let rx = div_x + 24.0;
+                        let rw = (sr.right() - 22.0 - rx).max(240.0);
+                        let ctrl_r = Rect::from_min_max(pos2(rx, sr.top() + 18.0), pos2(sr.right() - 22.0, sr.bottom() - 16.0));
+                        ui.scope_builder(UiBuilder::new().max_rect(ctrl_r).layout(Layout::top_down(Align::LEFT)), |ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+
+                            // Row 1: Title + Active pill on left, Accent/Background segmented switcher on right
+                            ui.horizontal(|ui| {
+                                ui.set_height(36.0);
+                                ui.label(egui::RichText::new("Custom theme").font(semibold(15.5)).color(p.text));
+                                if s.theme == ThemeId::Custom {
+                                    let (ar, _) = ui.allocate_exact_size(vec2(52.0, 20.0), Sense::hover());
+                                    ui.painter().rect_filled(ar, CornerRadius::same(10), alpha(p.accent, 0.16));
+                                    ui.painter().rect_stroke(ar, CornerRadius::same(10), Stroke::new(1.0, alpha(p.accent, 0.35)), StrokeKind::Inside);
+                                    ui.painter().text(ar.center(), Align2::CENTER_CENTER, "Active", semibold(10.5), p.accent);
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let prev_target = self.custom_target;
+                                    segmented(ui, &mut self.custom_target, &[(0u8, "Accent"), (1u8, "Background")], 92.0);
+                                    if self.custom_target != prev_target {
+                                        let c = if self.custom_target == 0 { s.custom_theme.accent } else { s.custom_theme.surface };
+                                        self.custom_hex = format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]);
+                                    }
+                                });
+                            });
+                            ui.add_space(10.0);
+
+                            // Row 2: Color swatch + full unclipped #RRGGBB hex input + RGB caption on left, Random/Reset on right
+                            ui.horizontal(|ui| {
+                                ui.set_height(32.0);
+                                let active_rgb = if self.custom_target == 0 { s.custom_theme.accent } else { s.custom_theme.surface };
+                                let (sw_r, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+                                ui.painter().rect_filled(sw_r, CornerRadius::same(7), Color32::from_rgb(active_rgb[0], active_rgb[1], active_rgb[2]));
+                                ui.painter().rect_stroke(sw_r, CornerRadius::same(7), Stroke::new(1.0, alpha(Color32::WHITE, 0.18)), StrokeKind::Inside);
+
+                                let hex_id = ui.scope_id().with("custom-hex-in");
+                                let hex_focused = ui.ctx().memory(|m| m.has_focus(hex_id));
+                                if !hex_focused {
+                                    self.custom_hex = format!("#{:02X}{:02X}{:02X}", active_rgb[0], active_rgb[1], active_rgb[2]);
+                                }
+                                let hex_resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.custom_hex)
+                                        .id(hex_id)
+                                        .desired_width(92.0)
+                                        .font(mono(13.0)),
+                                );
+                                if hex_resp.changed() {
+                                    if let Some(parsed) = parse_hex_rgb(&self.custom_hex) {
+                                        if self.custom_target == 0 {
+                                            s.custom_theme.accent = parsed;
+                                        } else {
+                                            s.custom_theme.surface = parsed;
+                                        }
+                                        edited = true;
+                                    }
+                                }
+                                if rw > 420.0 {
+                                    ui.label(
+                                        egui::RichText::new(format!("RGB {}, {}, {}", active_rgb[0], active_rgb[1], active_rgb[2]))
+                                            .font(mono(11.5))
+                                            .color(p.dim),
+                                    );
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if button(ui, "Reset").clicked() {
+                                        s.custom_theme = crate::settings::CustomTheme::default();
+                                        let c = if self.custom_target == 0 { s.custom_theme.accent } else { s.custom_theme.surface };
+                                        self.custom_hex = format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]);
+                                        edited = true;
+                                    }
+                                    if button(ui, "Random").clicked() {
+                                        let seed = (ui.input(|i| i.time) * 10000.0) as u64 ^ 0x9e37_79b9_7f4a_7c15;
+                                        let rh = ((seed.wrapping_mul(6364136223846793005) >> 32) % 360) as f32 / 360.0;
+                                        let rs = 0.62 + (((seed >> 16) % 32) as f32 / 100.0);
+                                        let rv = 0.88 + (((seed >> 8) % 12) as f32 / 100.0);
+                                        let acc = hsv_to_rgb(rh, rs, rv);
+                                        s.custom_theme.accent = acc;
+                                        s.custom_theme.surface = acc;
+                                        let c = if self.custom_target == 0 { s.custom_theme.accent } else { s.custom_theme.surface };
+                                        self.custom_hex = format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]);
+                                        edited = true;
+                                    }
+                                });
+                            });
+                            ui.add_space(12.0);
+
+                            // Crisp full-width sliders
+                            let label_w = 96.0;
+                            let pct_w = 42.0;
+                            let slider_w = (rw - label_w - pct_w - 20.0).max(120.0);
+                            let draw_slider = |ui: &mut Ui, label: &str, val_txt: String, v: &mut f32, lo: f32, hi: f32, col_start: Color32, col_end: Color32| -> bool {
+                                let mut ch = false;
+                                ui.horizontal(|ui| {
+                                    ui.set_height(28.0);
+                                    let (lr, _) = ui.allocate_exact_size(vec2(label_w, 28.0), Sense::hover());
+                                    ui.painter().text(lr.left_center(), Align2::LEFT_CENTER, label, body(12.5), p.muted);
+                                    let (r, resp) = ui.allocate_exact_size(vec2(slider_w, 28.0), Sense::click_and_drag());
+                                    let track = Rect::from_center_size(r.center(), vec2(slider_w - 14.0, 6.0));
+                                    if resp.is_pointer_button_down_on() || resp.dragged() {
+                                        if let Some(pos) = ui.ctx().pointer_interact_pos() {
+                                            let t = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0);
+                                            let nv = lo + t * (hi - lo);
+                                            if (nv - *v).abs() > 0.002 {
+                                                *v = nv;
+                                                ch = true;
+                                            }
+                                        }
+                                    }
+                                    let t = ((*v - lo) / (hi - lo)).clamp(0.0, 1.0);
+                                    let spt = ui.painter();
+                                    spt.rect_filled(track, CornerRadius::same(3), col_start);
+                                    let fill_r = Rect::from_min_max(track.min, pos2(track.left() + track.width() * t, track.bottom()));
+                                    spt.rect_filled(fill_r, CornerRadius::same(3), col_end);
+                                    spt.rect_stroke(track, CornerRadius::same(3), Stroke::new(1.0, alpha(Color32::WHITE, 0.07)), StrokeKind::Inside);
+                                    let kx = track.left() + track.width() * t;
+                                    if resp.hovered() || resp.dragged() {
+                                        spt.circle_filled(pos2(kx, track.center().y), 11.5, alpha(col_end, 0.24));
+                                    }
+                                    spt.circle_filled(pos2(kx, track.center().y), 7.0, Color32::WHITE);
+                                    spt.circle_stroke(pos2(kx, track.center().y), 7.0, Stroke::new(1.2, p.bg));
+                                    resp.on_hover_cursor(egui::CursorIcon::Grab);
+                                    let (pr, _) = ui.allocate_exact_size(vec2(pct_w, 28.0), Sense::hover());
+                                    ui.painter().text(pr.right_center(), Align2::RIGHT_CENTER, val_txt, mono(12.0), p.muted);
+                                });
+                                ch
+                            };
+
+                            // 1) Brightness
+                            let mut bright = val.clamp(0.25, 1.0);
+                            let full_hue = hsv_to_rgb(h, sat, 1.0);
+                            if draw_slider(
+                                ui,
+                                "Brightness",
+                                format!("{}%", (bright * 100.0).round() as u32),
+                                &mut bright,
+                                0.25,
+                                1.0,
+                                p.panel3,
+                                Color32::from_rgb(full_hue[0], full_hue[1], full_hue[2]),
+                            ) {
+                                let nr = hsv_to_rgb(h, sat, bright);
+                                if self.custom_target == 0 {
+                                    s.custom_theme.accent = nr;
+                                } else {
+                                    s.custom_theme.surface = nr;
+                                }
+                                self.custom_hex = format!("#{:02X}{:02X}{:02X}", nr[0], nr[1], nr[2]);
+                                edited = true;
+                            }
+                            ui.add_space(4.0);
+
+                            // 2) Surface tint
+                            let mut tint = s.custom_theme.tint.clamp(0.0, 1.0);
+                            let s_col = Color32::from_rgb(s.custom_theme.surface[0], s.custom_theme.surface[1], s.custom_theme.surface[2]);
+                            if draw_slider(
+                                ui,
+                                "Surface tint",
+                                format!("{}%", (tint * 100.0).round() as u32),
+                                &mut tint,
+                                0.0,
+                                1.0,
+                                p.panel3,
+                                mix(p.panel3, s_col, 0.78),
+                            ) {
+                                s.custom_theme.tint = tint;
+                                edited = true;
+                            }
+                            ui.add_space(4.0);
+
+                            // 3) Surface shade (OLED -> graphite)
+                            let mut lift = s.custom_theme.lift.clamp(0.0, 1.0);
+                            if draw_slider(
+                                ui,
+                                "Surface shade",
+                                format!("{}%", (lift * 100.0).round() as u32),
+                                &mut lift,
+                                0.0,
+                                1.0,
+                                Color32::from_rgb(10, 10, 12),
+                                Color32::from_rgb(104, 104, 114),
+                            ) {
+                                s.custom_theme.lift = lift;
+                                edited = true;
+                            }
+                            ui.add_space(12.0);
+
+                            // Row 6: Live palette preview swatches + Match accent action
+                            ui.horizontal(|ui| {
+                                ui.set_height(26.0);
+                                set_custom(s.custom_theme);
+                                let cp = palette(ThemeId::Custom);
+                                ui.label(egui::RichText::new("Palette").font(body(12.0)).color(p.dim));
+                                ui.add_space(4.0);
+                                for (lbl, col) in [("Background", cp.bg), ("Panel", cp.panel), ("Card", cp.panel2), ("Accent", cp.accent), ("Secondary", cp.accent2)] {
+                                    let (pr, presp) = ui.allocate_exact_size(vec2(24.0, 20.0), Sense::hover());
+                                    ui.painter().rect_filled(pr, CornerRadius::same(5), col);
+                                    ui.painter().rect_stroke(pr, CornerRadius::same(5), Stroke::new(1.0, alpha(Color32::WHITE, 0.14)), StrokeKind::Inside);
+                                    presp.on_hover_text(lbl);
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if s.custom_theme.surface != s.custom_theme.accent && link(ui, "Match background to accent", p.muted).clicked() {
+                                        s.custom_theme.surface = s.custom_theme.accent;
+                                        if self.custom_target == 1 {
+                                            let c = s.custom_theme.surface;
+                                            self.custom_hex = format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]);
+                                        }
+                                        edited = true;
+                                    }
+                                });
+                            });
+                        });
+
+                        if edited {
+                            s.theme = ThemeId::Custom;
+                            set_custom(s.custom_theme);
+                            set_theme(ThemeId::Custom);
+                        }
+                    });
+                }
                 ui.add_space(18.0);
             });
 
@@ -9664,9 +12765,14 @@ mod ui {
                 row(ui, w, "Edit after F9 screenshots", "Opens each F9 screenshot in the editor. Off is better mid-game.", false, |ui| {
                     toggle(ui, &mut s.shot_editor);
                 });
-                row(ui, w, "Screenshot", "Lossless PNG, saved and copied to the clipboard.", true, |ui| {
+                row(ui, w, "Screenshot", "Lossless PNG, saved and copied to the clipboard.", false, |ui| {
                     if keycaps(ui, &s.shot_key.parts(), listening == Some(Which::Shot)).clicked() {
                         start = Some(Which::Shot);
+                    }
+                });
+                row(ui, w, "Start / stop recording", "Records the screen until you press it again. Saved to the Recordings collection.", true, |ui| {
+                    if keycaps(ui, &s.record_key.parts(), listening == Some(Which::Rec)).clicked() {
+                        start = Some(Which::Rec);
                     }
                 });
                 if let Some(wh) = start {
@@ -9896,6 +13002,55 @@ mod ui {
                 });
             });
 
+            panel(ui, w, Icon::Stream, "Social", &if s.social_user.is_empty() { "Not signed in".to_string() } else { format!("Signed in as @{}", s.social_user) }, |ui, w| {
+                let mut go_social = false;
+                row(ui, w, "Account", "Post clips to ferrocap.xyz/clips, with 10 free clips hosted by Ferrocap. Sign in, edit your profile and manage it on the Social page.", false, |ui| {
+                    if button(ui, if s.social_user.is_empty() { "Sign in" } else { "Manage" }).clicked() {
+                        go_social = true;
+                    }
+                });
+                row(ui, w, "Show what I'm playing", "Your profile shows \"Playing Roblox\" (or whatever game Ferrocap sees) and counts your playtime per game.", false, |ui| {
+                    toggle(ui, &mut s.share_playing);
+                });
+                row(ui, w, "Your own storage", "For more than the free clips: a free Cloudflare R2 or Backblaze B2 bucket with public access. Ferrocap uploads there itself; your keys stay on this PC (encrypted).", false, |_| {});
+                let field = |ui: &mut Ui, label: &str, hint: &str, v: &mut String, secret: bool| {
+                    ui.horizontal(|ui| {
+                        ui.add_space(22.0);
+                        ui.add_sized([150.0, 20.0], egui::Label::new(egui::RichText::new(label).font(body(13.0)).color(pal().muted)));
+                        ui.add(egui::TextEdit::singleline(v).hint_text(hint).password(secret).desired_width((w - 230.0).min(460.0)).font(body(13.0)));
+                    });
+                };
+                field(ui, "Endpoint", "https://<account id>.r2.cloudflarestorage.com", &mut s.own_endpoint, false);
+                field(ui, "Region", "auto (R2) or e.g. us-west-004 (B2)", &mut s.own_region, false);
+                field(ui, "Bucket", "my-ferrocap-clips", &mut s.own_bucket, false);
+                field(ui, "Access key ID", "", &mut s.own_access_key, false);
+                let secret = self.social.secret_edit.get_or_insert_with(|| crate::social::unprotect(&s.own_secret));
+                let before = secret.clone();
+                field(ui, "Secret access key", "", secret, true);
+                if *secret != before {
+                    s.own_secret = crate::social::protect(secret);
+                }
+                field(ui, "Public link", "https://pub-xxxx.r2.dev", &mut s.own_public_url, false);
+                ui.horizontal(|ui| {
+                    ui.add_space(22.0);
+                    if self.social.storage_test.is_some() {
+                        ui.label(egui::RichText::new("Testing…").font(body(13.0)).color(pal().muted));
+                    } else if button(ui, "Test storage").clicked() {
+                        self.social.storage_msg = None;
+                        self.social.start_storage_test();
+                    }
+                    if let Some((ok, m)) = &self.social.storage_msg {
+                        ui.label(egui::RichText::new(m).font(body(13.0)).color(if *ok { pal().good } else { pal().warn }));
+                    }
+                });
+                self.social.tick(ui.ctx());
+                ui.add_space(14.0);
+                if go_social {
+                    self.go(Page::Social);
+                    self.social.view = if s.social_user.is_empty() { crate::social::View::Account } else { crate::social::View::Account };
+                }
+            });
+
             panel(ui, w, Icon::Settings, "General", &format!("Ferrocap {}", crate::release::VERSION), |ui, w| {
                 let st = crate::update::status();
                 let desc = match &st {
@@ -9947,6 +13102,38 @@ mod ui {
                     );
                 });
                 }
+                row(ui, w, "Send to Discord", "Paste a webhook link: in your Discord server, Server Settings → Integrations → Webhooks → New Webhook → Copy Webhook URL. Then use \"Send to Discord\" on any clip.", false, |ui| {
+                    let ok = crate::share::webhook_ok(&s.discord_webhook);
+                    if !s.discord_webhook.is_empty() && button(ui, "Clear").clicked() {
+                        s.discord_webhook.clear();
+                    }
+                    if button(ui, "Paste").clicked() {
+                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                            if let Ok(txt) = cb.get_text() {
+                                let clean = txt.trim().trim_matches('"').trim_matches('\'').trim();
+                                if !clean.is_empty() {
+                                    s.discord_webhook = clean.to_string();
+                                }
+                            }
+                        }
+                    }
+                    let id = ui.scope_id().with("discord-webhook-edit");
+                    let focused = ui.ctx().memory(|m| m.has_focus(id));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut s.discord_webhook)
+                            .id(id)
+                            .hint_text("https://discord.com/api/webhooks/…")
+                            .desired_width(240.0)
+                            .password(ok && !focused)
+                            .font(body(13.0)),
+                    );
+                    if ok {
+                        ui.label(egui::RichText::new("Ready").font(semibold(12.0)).color(p.good));
+                    }
+                });
+                row(ui, w, "Discord upload limit", "Clips bigger than this are shrunk to fit before sending. 10 MB normally; 50 or 100 MB on boosted servers.", false, |ui| {
+                    segmented(ui, &mut s.discord_max_mb, &[(10, "10 MB"), (50, "50 MB"), (100, "100 MB")], 70.0);
+                });
                 row(ui, w, "Sound on F8", "A short chirp the moment you press it, so you know it caught the moment.", false, |ui| {
                     toggle(ui, &mut s.sound);
                 });
@@ -9966,6 +13153,7 @@ mod ui {
                 ("Open Ferrocap", String::new(), 0),
                 ("Save clip", s.clip_key.label(), 1),
                 ("Screenshot", s.shot_key.label(), 2),
+                (if self.core.engine.recording_secs().is_some() { "Stop recording" } else { "Start recording" }, s.record_key.label(), 9),
                 ("Snip", if s.snip_override { "Win+Shift+S".to_string() } else { String::new() }, 8),
                 (if s.paused { "Resume buffering" } else { "Pause buffering" }, String::new(), 3),
                 ("-", String::new(), 255),
@@ -9983,6 +13171,7 @@ mod ui {
             let mut close = false;
             let builder = egui::ViewportBuilder::default()
                 .with_title("Ferrocap menu")
+                .with_transparent(true)
                 .with_decorations(false)
                 .with_resizable(false)
                 .with_always_on_top()
@@ -10073,11 +13262,13 @@ mod ui {
                         c.request_show();
                     }
                     8 => crate::snip::trigger(200, false),
+                    9 => c.toggle_recording(),
                     _ => c.request_quit(),
                 }
             }
             if close || lost_focus || stale {
                 self.menu = None;
+                crate::viewport_closed(egui::ViewportId::from_hash_of("ferrocap-tray-menu"), "Ferrocap menu");
             }
         }
 
@@ -10194,6 +13385,226 @@ mod ui {
 
     /// "Roblox 2026-11-19 21-04-33" -> ("Roblox", "2026-11-19 21-04-33")
     /// "Ferrocap_Clip_2026-11-19_21-04-33" -> ("Clip", "Nov 19 · 21:04")
+    /// The hero artwork: a living pixel-art sunset over a lake, in the theme's accent. Dithered sky with
+    /// twinkling stars, a striped retro sun, two mountain ridges drifting at different depths, a lake that
+    /// reflects the sun with shimmering ripples, a few birds, and pixels that light up around the cursor.
+    /// Built as one mesh of pixel runs, so it's cheap to redraw every frame.
+    fn draw_pixel_scene(pt: &egui::Painter, r: Rect, t: f32, mouse: Option<Pos2>) {
+        use egui::epaint::{Mesh, Vertex, WHITE_UV};
+        let p = pal();
+        let px = 6.0f32;
+        let cols = (r.width() / px).ceil() as i32;
+        let rows = (r.height() / px).ceil() as i32;
+        // 8-step palette from the background up through the accent to near-white
+        let ramp = [
+            mix(p.bg, p.accent, 0.04),
+            mix(p.bg, p.accent, 0.12),
+            mix(p.bg, p.accent, 0.24),
+            mix(p.bg, p.accent, 0.42),
+            mix(p.bg, p.accent, 0.66),
+            p.accent,
+            mix(p.accent, Color32::WHITE, 0.35),
+            mix(p.accent, Color32::WHITE, 0.72),
+        ];
+        const BAYER: [[f32; 4]; 4] = [[0.0, 8.0, 2.0, 10.0], [12.0, 4.0, 14.0, 6.0], [3.0, 11.0, 1.0, 9.0], [15.0, 7.0, 13.0, 5.0]];
+        let hash = |x: i32, y: i32| -> f32 {
+            let h = (x as u32).wrapping_mul(374_761_393) ^ (y as u32).wrapping_mul(668_265_263);
+            let h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+            ((h ^ (h >> 16)) & 0xffff) as f32 / 65_535.0
+        };
+        // smooth 1D value noise for the ridges
+        let noise = |x: f32, seed: i32| -> f32 {
+            let i = x.floor() as i32;
+            let f = x - i as f32;
+            let f = f * f * (3.0 - 2.0 * f);
+            let a = hash(i, seed);
+            let b = hash(i + 1, seed);
+            a + (b - a) * f
+        };
+        let horizon = (rows as f32 * 0.64).round() as i32;
+        let sun_x = cols as f32 * 0.66;
+        let sun_y = horizon as f32 - rows as f32 * 0.30 + (t * 0.35).sin() * 0.6;
+        let sun_r = rows as f32 * 0.22;
+        let mouse_cell = mouse.map(|m| ((m.x - r.left()) / px, (m.y - r.top()) / px));
+        // ridge heights (rows above the horizon) for the far and near mountains, scrolling slowly
+        let ridge = |x: i32, speed: f32, scale: f32, height: f32, seed: i32| -> f32 {
+            let u = (x as f32 + t * speed) / scale;
+            let n = 0.55 * noise(u, seed) + 0.3 * noise(u * 2.3, seed + 9) + 0.15 * noise(u * 5.1, seed + 21);
+            height * ((n - 0.22) / 0.6).clamp(0.08, 1.0) // stretched so peaks and valleys read clearly
+        };
+        let mut m = Mesh::default();
+        let mut push_run = |x0: i32, x1: i32, y: i32, c: Color32| {
+            let a = pos2(r.left() + x0 as f32 * px, r.top() + y as f32 * px);
+            let b = pos2(r.left() + x1 as f32 * px, r.top() + (y + 1) as f32 * px);
+            let i = m.vertices.len() as u32;
+            for q in [a, pos2(b.x, a.y), b, pos2(a.x, b.y)] {
+                m.vertices.push(Vertex { pos: q, uv: WHITE_UV, color: c });
+            }
+            m.add_triangle(i, i + 1, i + 2);
+            m.add_triangle(i, i + 2, i + 3);
+        };
+        let far: Vec<f32> = (0..cols).map(|x| ridge(x, 1.2, 14.0, rows as f32 * 0.42, 3)).collect();
+        let near: Vec<f32> = (0..cols).map(|x| ridge(x, 3.0, 9.0, rows as f32 * 0.2, 41)).collect();
+        for y in 0..rows {
+            let mut run_start = 0;
+            let mut run_lvl = usize::MAX;
+            for x in 0..=cols {
+                let lvl = if x == cols {
+                    usize::MAX - 1
+                } else {
+                    let fy = y as f32;
+                    let fx = x as f32;
+                    let mut v: f32; // 0..7 on the ramp
+                    if y < horizon {
+                        // sky: dark at the top, warm toward the horizon
+                        let k = fy / horizon as f32;
+                        v = 0.5 + k.powf(1.5) * 4.3;
+                        // sun with retro stripes in its lower half
+                        let d = ((fx - sun_x).powi(2) + ((fy - sun_y) * 1.0).powi(2)).sqrt();
+                        if d < sun_r {
+                            let below = fy - sun_y;
+                            let stripe = below > 0.0 && ((below + t * 1.5) as i32).rem_euclid(4) == 0 && below < sun_r * 0.95;
+                            if !stripe {
+                                v = 5.2 + (1.0 - d / sun_r) * 2.2 - (below.max(0.0) / sun_r) * 1.0;
+                            }
+                        } else if d < sun_r * 2.2 {
+                            v += (1.0 - (d - sun_r) / (sun_r * 1.2)).max(0.0) * 1.6; // halo
+                        }
+                        // stars in the upper sky
+                        if k < 0.4 && hash(x, y) > 0.992 {
+                            let tw = 0.5 + 0.5 * (t * (1.0 + hash(y, x) * 2.5) + hash(x + 7, y) * 30.0).sin();
+                            v = v.max(2.0 + tw * 3.0);
+                        }
+                        // mountains (far, then near, in front)
+                        let hf = far[x as usize];
+                        let hn = near[x as usize];
+                        // dark silhouettes against the glowing sky, with a lit rim on the far ridge
+                        if fy >= horizon as f32 - hf {
+                            let top = fy < horizon as f32 - hf + 1.0;
+                            v = if top { 2.6 } else { 1.1 + (fy - (horizon as f32 - hf)) / hf.max(1.0) * 0.3 };
+                        }
+                        if fy >= horizon as f32 - hn {
+                            v = 0.15;
+                        }
+                    } else {
+                        // lake: mirrored sky, darker, with the sun's reflection broken into ripples
+                        let depth = (fy - horizon as f32) / (rows - horizon).max(1) as f32;
+                        v = 1.0 + (1.0 - depth) * 1.6;
+                        let wob = (fy * 1.7 + t * 2.4).sin() * 1.8 + (fy * 0.6 - t * 1.3).sin() * 1.2;
+                        let width = sun_r * (1.1 - depth * 0.55) * (0.65 + 0.35 * (fy * 2.1 + t * 3.0).sin().abs());
+                        if (fx - sun_x - wob).abs() < width && ((y + (t * 2.0) as i32) % 2 == 0 || depth < 0.15) {
+                            v = 5.0 + (1.0 - depth) * 1.6;
+                        }
+                        // little horizontal sparkles on the water
+                        if hash(x / 3, y) > 0.94 && (t * 1.6 + hash(y, x / 3) * 6.0).sin() > 0.75 {
+                            v = v.max(4.2);
+                        }
+                    }
+                    // birds: three tiny "v" shapes gliding left
+                    for b in 0..3 {
+                        let bx = (cols as f32 + 20.0) - ((t * (3.5 + b as f32) + b as f32 * 37.0) % (cols as f32 + 40.0));
+                        let by = rows as f32 * (0.22 + 0.09 * b as f32) + (t * 2.0 + b as f32).sin() * 1.2;
+                        let flap = ((t * 6.0 + b as f32) as i32 % 2) as f32;
+                        let dx = fx - bx.round();
+                        let dy = fy - by.round();
+                        if (dx.abs() == 1.0 && dy == -flap) || (dx == 0.0 && dy == 0.0) {
+                            v = 0.3;
+                        }
+                    }
+                    // cursor: pixels light up around it
+                    if let Some((mx, my)) = mouse_cell {
+                        let d = ((fx + 0.5 - mx).powi(2) + (fy + 0.5 - my).powi(2)).sqrt();
+                        if d < 7.0 {
+                            v += (1.0 - d / 7.0) * 2.2;
+                        }
+                    }
+                    // ordered dithering between ramp steps
+                    let th = BAYER[(y & 3) as usize][(x & 3) as usize] / 16.0;
+                    ((v + th - 0.5).floor().clamp(0.0, 7.0)) as usize
+                };
+                if lvl != run_lvl {
+                    if run_lvl < ramp.len() && x > run_start {
+                        push_run(run_start, x, y, ramp[run_lvl]);
+                    }
+                    run_start = x;
+                    run_lvl = lvl;
+                }
+            }
+        }
+        pt.add(egui::Shape::mesh(m));
+    }
+
+    /// The hero picture as live halftone dots: the picture drifts slowly under the grid, a soft light
+    /// wave sweeps across (dots swell and brighten), single dots twinkle, pixel sparks pop up and fade,
+    /// and dots bloom around the mouse.
+    fn draw_live_halftone(pt: &egui::Painter, r: Rect, grid: &(usize, usize, Vec<f32>), t: f32, mouse: Option<Pos2>) {
+        let p = pal();
+        let (gc, gr, lum) = (grid.0, grid.1, &grid.2);
+        let cell = 8.0f32;
+        let cols = (r.width() / cell).ceil() as i32;
+        let rows = (r.height() / cell).ceil() as i32;
+        let paper = mix(p.bg, p.accent, 0.10);
+        pt.rect_filled(r, CornerRadius::same(16), paper);
+        // slow drift + breathing zoom of the picture under the grid
+        let z = 1.08 + 0.04 * (t * std::f32::consts::TAU / 26.0).sin();
+        let (du, dv) = (0.04 * (t * 0.11).sin(), 0.04 * (t * 0.083).cos());
+        let sample = |u: f32, v: f32| -> f32 {
+            let u = ((u - 0.5) / z + 0.5 + du).clamp(0.0, 0.9999);
+            let v = ((v - 0.5) / z + 0.5 + dv).clamp(0.0, 0.9999);
+            let (x, y) = (u * (gc - 1) as f32, v * (gr - 1) as f32);
+            let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+            let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+            let at = |xx: usize, yy: usize| lum[yy.min(gr - 1) * gc + xx.min(gc - 1)];
+            let a = at(x0, y0) + (at(x0 + 1, y0) - at(x0, y0)) * fx;
+            let b = at(x0, y0 + 1) + (at(x0 + 1, y0 + 1) - at(x0, y0 + 1)) * fx;
+            a + (b - a) * fy
+        };
+        let hash = |x: i32, y: i32| -> f32 {
+            let h = (x as u32).wrapping_mul(374_761_393) ^ (y as u32).wrapping_mul(668_265_263);
+            let h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+            ((h ^ (h >> 16)) & 0xffff) as f32 / 65_535.0
+        };
+        let ink = p.accent;
+        let light = mix(p.accent, Color32::WHITE, 0.55);
+        // the sweeping light: a diagonal band crossing every ~7 s
+        let sweep = ((t / 7.0).fract() * 1.6 - 0.3) * (cols + rows) as f32;
+        for y in 0..rows {
+            for x in 0..cols {
+                let c = pos2(r.left() + (x as f32 + 0.5) * cell, r.top() + (y as f32 + 0.5) * cell);
+                let l = sample((x as f32 + 0.5) / cols as f32, (y as f32 + 0.5) / rows as f32);
+                let h = hash(x, y);
+                let d = (x + y) as f32 - sweep;
+                let wave = (-d * d / 60.0).exp(); // 0..1 inside the band
+                let twinkle = 0.5 + 0.5 * (t * (1.3 + h * 2.2) + h * 40.0).sin();
+                let mut boost = wave * 0.55 + twinkle * 0.08 * l;
+                if let Some(m) = mouse {
+                    let dm = c.distance(m);
+                    boost += (1.0 - dm / 90.0).clamp(0.0, 1.0).powi(2) * 0.6;
+                }
+                let lv = (l + boost * (0.35 + l)).clamp(0.0, 1.2);
+                let rad = cell * 0.5 * (0.16 + 0.9 * lv.sqrt()).min(1.05);
+                if rad < 0.6 {
+                    continue;
+                }
+                let col = if lv < 0.65 { mix(mix(paper, ink, 0.35), ink, lv / 0.65) } else { mix(ink, light, ((lv - 0.65) / 0.4).min(1.0)) };
+                pt.circle_filled(c, rad, col);
+            }
+        }
+        // pixel sparks: a few random cells flash as little squares and fade
+        for i in 0..14u32 {
+            let slot = (t * 0.9 + i as f32 * 0.37).floor();
+            let life = (t * 0.9 + i as f32 * 0.37).fract();
+            let sx = (hash(i as i32 * 31 + slot as i32, 7) * cols as f32) as i32;
+            let sy = (hash(i as i32 * 17, slot as i32 + 3) * rows as f32) as i32;
+            let a = (1.0 - (life * 2.0 - 1.0).abs()).powi(2);
+            if a > 0.02 {
+                let c = pos2(r.left() + (sx as f32 + 0.5) * cell, r.top() + (sy as f32 + 0.5) * cell);
+                let sz = cell * (0.5 + 0.5 * a);
+                pt.rect_filled(Rect::from_center_size(c, vec2(sz, sz)), CornerRadius::same(1), alpha(light, 0.85 * a));
+            }
+        }
+    }
+
     /// Soft round glow (radial gradient) for the hero's moving light.
     fn soft_glow(p: &egui::Painter, center: Pos2, radius: f32, color: Color32, a: f32) {
         use egui::epaint::{Mesh, Vertex, WHITE_UV};
@@ -10457,6 +13868,10 @@ mod ui {
             ("screenshot", &["screenshot", "f9"]),
             ("color", &["theme"]),
             ("colour", &["theme"]),
+            ("custom", &["theme"]),
+            ("wheel", &["theme"]),
+            ("accent", &["theme"]),
+            ("hex", &["theme"]),
             ("dark", &["theme"]),
             ("look", &["theme", "appearance"]),
             ("bitrate", &["quality"]),
@@ -10551,6 +13966,38 @@ mod ui {
         });
     }
 
+    /// Smooth antialiased 240×240 HSV color circle (full value = 1.0; tinted live for brightness).
+    fn build_color_wheel_texture(ctx: &egui::Context) -> egui::TextureHandle {
+        let size = 240usize;
+        let half = size as f32 * 0.5;
+        let rad = half - 1.5;
+        let mut rgba = vec![0u8; size * size * 4];
+        for y in 0..size {
+            let dy = y as f32 + 0.5 - half;
+            for x in 0..size {
+                let dx = x as f32 + 0.5 - half;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let cov = (rad - dist + 0.75).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let sat = (dist / rad).clamp(0.0, 1.0);
+                let hue = dy.atan2(dx).rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU;
+                let rgb = hsv_to_rgb(hue, sat, 1.0);
+                let idx = (y * size + x) * 4;
+                rgba[idx] = rgb[0];
+                rgba[idx + 1] = rgb[1];
+                rgba[idx + 2] = rgb[2];
+                rgba[idx + 3] = (cov * 255.0).round() as u8;
+            }
+        }
+        ctx.load_texture(
+            "custom-color-wheel",
+            egui::ColorImage::from_rgba_unmultiplied([size, size], &rgba),
+            egui::TextureOptions::LINEAR,
+        )
+    }
+
     fn theme_card(ui: &mut Ui, t: ThemeId, on: bool, w: f32) -> egui::Response {
         let cur = pal();
         let tp = palette(t);
@@ -10575,8 +14022,29 @@ mod ui {
         }
         pt.rect_filled(Rect::from_min_size(mini.min + vec2(8.0, 8.0), vec2(26.0, 6.0)), CornerRadius::same(2), tp.line2);
         pt.text(pos2(inner.left() + 2.0, inner.bottom() - 10.0), Align2::LEFT_CENTER, t.name(), semibold(14.0), tp.text);
-        pt.rect_filled(Rect::from_center_size(pos2(inner.right() - 8.0, inner.bottom() - 10.0), vec2(14.0, 14.0)), CornerRadius::same(4), tp.accent);
-        let stroke = if on { Stroke::new(2.0, cur.text) } else if resp.hovered() { Stroke::new(1.0, cur.muted) } else { Stroke::new(1.0, cur.line2) };
+        if t == ThemeId::Custom {
+            let sc = pos2(inner.right() - 8.0, inner.bottom() - 10.0);
+            let segs = 12usize;
+            for i in 0..segs {
+                let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
+                let a1 = ((i + 1) as f32 / segs as f32) * std::f32::consts::TAU;
+                let rgb = hsv_to_rgb(i as f32 / segs as f32, 0.85, 1.0);
+                let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                pt.add(egui::Shape::convex_polygon(
+                    vec![sc, sc + vec2(a0.cos() * 7.5, a0.sin() * 7.5), sc + vec2(a1.cos() * 7.5, a1.sin() * 7.5)],
+                    col,
+                    Stroke::NONE,
+                ));
+            }
+            pt.circle_filled(sc, 3.2, tp.accent);
+        } else if t == ThemeId::Aurora {
+            let sr = Rect::from_center_size(pos2(inner.right() - 8.0, inner.bottom() - 10.0), vec2(14.0, 14.0));
+            pt.rect_filled(Rect::from_min_size(sr.min, vec2(7.0, 14.0)), CornerRadius { nw: 4, sw: 4, ne: 0, se: 0 }, tp.accent);
+            pt.rect_filled(Rect::from_min_size(pos2(sr.center().x, sr.top()), vec2(7.0, 14.0)), CornerRadius { nw: 0, sw: 0, ne: 4, se: 4 }, tp.accent2);
+        } else {
+            pt.rect_filled(Rect::from_center_size(pos2(inner.right() - 8.0, inner.bottom() - 10.0), vec2(14.0, 14.0)), CornerRadius::same(4), tp.accent);
+        }
+        let stroke = if on { Stroke::new(2.0, cur.accent) } else if resp.hovered() { Stroke::new(1.0, cur.muted) } else { Stroke::new(1.0, cur.line2) };
         pt.rect_stroke(r, CornerRadius::same(12), stroke, StrokeKind::Inside);
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
@@ -10647,7 +14115,8 @@ mod discord {
 
     const DETECTABLE_URL: &str = "https://discord.com/api/v9/applications/detectable";
     /// The current app icon, straight from the repo, so the status always matches the exe's icon.
-    const LOGO_URL: &str = "https://raw.githubusercontent.com/maykha3v/ferrocap-releases/main/assets/icon-rounded.png";
+    // (?v= changes whenever the logo does: Discord caches outside images by their address)
+    const LOGO_URL: &str = "https://raw.githubusercontent.com/maykha3v/ferrocap-releases/main/assets/icon-rounded.png?v=3";
 
     #[derive(Default, serde::Serialize, serde::Deserialize)]
     struct IconIndex {
@@ -11152,6 +14621,173 @@ mod update {
 // snip
 // ================================================================================================
 
+mod share {
+    //! "Send to Discord": posts a clip or screenshot to a Discord channel through a webhook link the
+    //! user made in their server. Clips bigger than the server's upload limit are shrunk to fit first
+    //! (bitrate from the limit and the clip's length; lower resolution only when that bitrate is low).
+
+    use std::path::{Path, PathBuf};
+    use std::process::Stdio;
+
+    use crate::app::{HudPhase, ToastKind, core, hud_set};
+    use crate::sys;
+
+    pub fn webhook_ok(u: &str) -> bool {
+        let u = u.trim().trim_matches('"').trim_matches('\'').trim();
+        let rest = ["https://discord.com/api/", "https://discordapp.com/api/", "https://canary.discord.com/api/", "https://ptb.discord.com/api/"]
+            .iter()
+            .find_map(|p| u.strip_prefix(p));
+        let Some(rest) = rest else { return false };
+        let after = if let Some(r) = rest.strip_prefix("webhooks/") {
+            Some(r)
+        } else if let Some(v) = rest.strip_prefix('v') {
+            v.find("/webhooks/").filter(|&i| i > 0 && v[..i].bytes().all(|b| b.is_ascii_digit())).map(|i| &v[i + 10..])
+        } else {
+            None
+        };
+        after.is_some_and(|r| r.contains('/') && r.len() > 12)
+    }
+
+    /// Send `path` to the Discord webhook from Settings (in the background).
+    pub fn send_to_discord(path: PathBuf, title: Option<String>) {
+        let s = core().settings();
+        let hook = s.discord_webhook.trim().trim_matches('"').trim_matches('\'').trim().to_string();
+        if !webhook_ok(&hook) {
+            core().toast(ToastKind::Error, "Discord isn't set up yet", "Paste your Discord webhook link in Settings → General → Send to Discord.", None);
+            *core().goto.lock().unwrap() = Some(3);
+            core().repaint();
+            return;
+        }
+        let limit = (s.discord_max_mb.clamp(1, 500) as u64) * 1_000_000 * 97 / 100;
+        std::thread::spawn(move || {
+            hud_set(HudPhase::Working { title: "Sending to Discord".into(), detail: name_of(&path), progress: None });
+            match run(&path, &hook, limit, title) {
+                Ok(()) => {
+                    hud_set(HudPhase::Done { title: "Sent to Discord".into(), detail: name_of(&path) });
+                    core().toast(ToastKind::Clip, "Sent to Discord", name_of(&path), None);
+                }
+                Err(e) => {
+                    hud_set(HudPhase::Failed { detail: e.clone() });
+                    core().toast(ToastKind::Error, "Couldn't send to Discord", e, None);
+                }
+            }
+        });
+    }
+
+    fn name_of(p: &Path) -> String {
+        p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+    }
+
+    fn run(path: &Path, hook: &str, limit: u64, title: Option<String>) -> Result<(), String> {
+        let size = std::fs::metadata(path).map_err(|_| "The file isn't there any more.".to_string())?.len();
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let video = matches!(ext.as_str(), "mp4" | "mkv" | "mov" | "webm");
+        let mut temp: Option<PathBuf> = None;
+        let send: PathBuf = if size <= limit {
+            path.to_path_buf()
+        } else if video {
+            hud_set(HudPhase::Working { title: "Sending to Discord".into(), detail: "Shrinking it to fit Discord's limit".into(), progress: None });
+            let t = shrink(path, limit)?;
+            temp = Some(t.clone());
+            t
+        } else {
+            // a huge screenshot: as a high-quality JPEG instead
+            let img = image::open(path).map_err(|e| e.to_string())?.to_rgb8();
+            let t = std::env::temp_dir().join(format!("ferrocap-discord-{}.jpg", std::process::id()));
+            let f = std::fs::File::create(&t).map_err(|e| e.to_string())?;
+            image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(f), 88).encode_image(&img).map_err(|e| e.to_string())?;
+            temp = Some(t.clone());
+            t
+        };
+        hud_set(HudPhase::Working { title: "Sending to Discord".into(), detail: "Uploading".into(), progress: None });
+        let r = upload(&send, hook, title);
+        if let Some(t) = temp {
+            let _ = std::fs::remove_file(t);
+        }
+        r
+    }
+
+    /// Shrink a clip to fit `limit` bytes (for posting); a temporary file.
+    pub fn shrink_to(path: &Path, limit: u64) -> Result<PathBuf, String> {
+        shrink(path, limit)
+    }
+
+    pub fn shrink_for_test(path: &Path, limit: u64) -> Result<(PathBuf, u64), String> {
+        let t = shrink(path, limit)?;
+        let n = std::fs::metadata(&t).map(|m| m.len()).unwrap_or(0);
+        Ok((t, n))
+    }
+
+    /// Re-encode a clip so it fits in `limit` bytes. Returns the temporary file.
+    fn shrink(path: &Path, limit: u64) -> Result<PathBuf, String> {
+        let ff = sys::ffmpeg_path().ok_or("ffmpeg.exe not found")?;
+        let pr = crate::editor::probe(path).ok_or("Couldn't read the clip.")?;
+        let dur = pr.duration.max(0.5);
+        let audio = !pr.tracks.is_empty();
+        let a_bps = if audio { 128_000.0 } else { 0.0 };
+        let out = std::env::temp_dir().join(format!("ferrocap-discord-{}.mp4", std::process::id()));
+        for k in [0.90f64, 0.72, 0.55] {
+            let v_bps = (limit as f64 * 8.0 * k / dur) - a_bps;
+            if v_bps < 250_000.0 {
+                return Err(format!("At {:.0} s it's too long for Discord's {} MB limit. Trim it in the editor first.", dur, limit / 1_000_000 + 1));
+            }
+            // lower resolution only when the bitrate is too low for it to look good
+            let h = if v_bps >= 6_000_000.0 { 1080 } else if v_bps >= 2_800_000.0 { 720 } else { 480 };
+            let h = h.min(pr.height.max(2)) & !1;
+            let v = v_bps.round() as u64;
+            let mut cmd = sys::quiet(&ff);
+            cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"]).arg(path);
+            cmd.args(["-map", "0:v:0"]);
+            if audio {
+                cmd.args(["-map", "0:a:0", "-c:a", "aac", "-b:a", "128k", "-ac", "2"]);
+            }
+            cmd.args(["-vf", &format!("fps=fps='min(source_fps,60)',scale=-2:{h}:flags=lanczos,setsar=1")]);
+            cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"]);
+            cmd.args(["-b:v", &v.to_string(), "-maxrate", &(v * 11 / 10).to_string(), "-bufsize", &v.to_string()]);
+            cmd.args(["-movflags", "+faststart"]).arg(&out);
+            cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+            let o = cmd.output().map_err(|e| e.to_string())?;
+            if !o.status.success() {
+                let e = String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("shrinking failed").to_string();
+                return Err(crate::engine::tidy_error(&e));
+            }
+            if std::fs::metadata(&out).map(|m| m.len()).unwrap_or(u64::MAX) <= limit {
+                return Ok(out);
+            }
+        }
+        let _ = std::fs::remove_file(&out);
+        Err("Couldn't shrink it enough for Discord. Trim it in the editor first.".into())
+    }
+
+    fn upload(file: &Path, hook: &str, title: Option<String>) -> Result<(), String> {
+        let name = name_of(file);
+        let content = match title {
+            Some(t) if !t.is_empty() => format!("{t} · clipped with Ferrocap"),
+            _ => "Clipped with Ferrocap".to_string(),
+        };
+        let payload = serde_json::json!({ "content": content, "username": "Ferrocap" }).to_string();
+        let url = if hook.contains('?') { format!("{hook}&wait=true") } else { format!("{hook}?wait=true") };
+        let o = sys::quiet("curl.exe")
+            .args(["-sS", "--max-time", "600", "-w", "\n%{http_code}", "-F"])
+            .arg(format!("payload_json={payload}"))
+            .arg("-F")
+            .arg(format!("files[0]=@{};filename={}", file.display(), name))
+            .arg(&url)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("curl: {e}"))?;
+        let out = String::from_utf8_lossy(&o.stdout).to_string();
+        let code: u32 = out.lines().last().and_then(|l| l.trim().parse().ok()).unwrap_or(0);
+        match code {
+            200..=299 => Ok(()),
+            413 => Err("Too big for this Discord server. Lower the size limit in Settings, or trim the clip.".into()),
+            401 | 403 | 404 => Err("Discord didn't accept the webhook link. Make a new one and paste it in Settings.".into()),
+            0 => Err(crate::engine::tidy_error(String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("No connection to Discord."))),
+            c => Err(format!("Discord answered {c}.")),
+        }
+    }
+}
+
 mod snip {
     //! Snipping: Win+Shift+S (or tray / top bar) freezes the screen under the cursor, then you pick a
     //! region, a window or the whole screen. The snip opens in an editor with drawing tools.
@@ -11176,7 +14812,7 @@ mod snip {
     }
 
     impl Img {
-        fn crop(&self, x: u32, y: u32, w: u32, h: u32) -> Img {
+        pub(crate) fn crop(&self, x: u32, y: u32, w: u32, h: u32) -> Img {
             let (x, y) = (x.min(self.w - 1), y.min(self.h - 1));
             let (w, h) = (w.min(self.w - x).max(1), h.min(self.h - y).max(1));
             let mut out = Vec::with_capacity((w * h * 4) as usize);
@@ -11198,10 +14834,144 @@ mod snip {
     }
 
     static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+    static SNIP_T0: Mutex<Option<Instant>> = Mutex::new(None);
+
+    /// Timing of the current snip, written as one line to %LOCALAPPDATA%\Ferrocap\snip.log when it closes:
+    /// how long the grab and the first frame took, and every frame's time over the first 3 seconds.
+    struct SnipTimes {
+        start: Instant,
+        grab_ms: f32,
+        /// (ms since the key press, ms this frame's overlay took to draw)
+        frames: Vec<(f32, f32)>,
+        /// named steps along the way (ms since the key press)
+        events: Vec<(&'static str, f32)>,
+    }
+
+    /// Note a step of the current snip in snip.log.
+    pub fn snip_event(name: &'static str) {
+        let mut st = SNIP_TIMES.lock().unwrap();
+        if let Some(t) = st.as_mut() {
+            let at = t.start.elapsed().as_secs_f32() * 1000.0;
+            t.events.push((name, at));
+        } else {
+            // between snips (e.g. the main window being put back): a line of its own
+            drop(st);
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crate::settings::cache_dir().join("snip.log")) {
+                let _ = writeln!(f, "[{}] {name}", sys::timestamp());
+            }
+        }
+    }
+    static SNIP_TIMES: Mutex<Option<SnipTimes>> = Mutex::new(None);
+
+    fn snip_times_frame(draw_ms: f32) {
+        if let Some(t) = SNIP_TIMES.lock().unwrap().as_mut() {
+            let at = t.start.elapsed().as_secs_f32() * 1000.0;
+            if at < 3000.0 {
+                t.frames.push((at, draw_ms));
+            }
+        }
+    }
+
+    fn snip_times_write() {
+        let Some(t) = SNIP_TIMES.lock().unwrap().take() else {
+            log::warn!("snip log: no timing recorded");
+            return;
+        };
+        let first = t.frames.first().map(|f| f.0).unwrap_or(0.0);
+        // the window is shown (uncloaked) after its 3rd frame
+        let shown = t.frames.get(2).map(|f| f.0).unwrap_or(0.0);
+        let gaps: Vec<String> = t.frames.windows(2).skip(2).map(|w| format!("{:.0}", w[1].0 - w[0].0)).collect();
+        let slow_draws: Vec<String> = t.frames.iter().skip(1).filter(|f| f.1 > 8.0).map(|f| format!("{:.0}@{:.0}", f.1, f.0)).collect();
+        let ev: Vec<String> = t.events.iter().map(|e| format!("{} {:.0}", e.0, e.1)).collect();
+        let line = format!(
+            "[{}] steps: {} | grab {:.0} ms, first frame at {:.0} ms (took {:.0} ms), on screen at {:.0} ms | frame gaps after showing (ms): {} | slow draws (ms@time): {}
+",
+            sys::timestamp(),
+            ev.join(", "),
+            t.grab_ms,
+            first,
+            t.frames.first().map(|f| f.1).unwrap_or(0.0),
+            shown,
+            gaps.join(" "),
+            if slow_draws.is_empty() { "none".to_string() } else { slow_draws.join(" ") }
+        );
+        use std::io::Write as _;
+        let path = crate::settings::cache_dir().join("snip.log");
+        // keep it small: start over past 200 KB (the previous one is kept as snip.old.log)
+        if std::fs::metadata(&path).map(|m| m.len() > 200_000).unwrap_or(false) {
+            let _ = std::fs::rename(&path, path.with_file_name("snip.old.log"));
+        }
+        match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(line.as_bytes()) {
+                    log::warn!("snip log: write failed: {e}");
+                }
+            }
+            Err(e) => log::warn!("snip log: open failed: {e}"),
+        }
+    }
     static PENDING_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
     pub fn has_pending() -> bool {
-        PENDING.lock().unwrap().is_some() || PENDING_FILE.lock().unwrap().is_some()
+        PENDING.lock().unwrap().is_some() || PENDING_FILE.lock().unwrap().is_some() || RESULT.lock().unwrap().is_some()
+    }
+
+    /// A finished snip from the overlay window (see `snipwin`) for the app: (image or cancelled, monitor,
+    /// bring the main window back)
+    static RESULT: Mutex<Option<(Option<Img>, (i32, i32, i32, i32), bool)>> = Mutex::new(None);
+
+    /// The overlay window is done. Copy-only snips and plain cancels are finished right here; the rest
+    /// (the editor, bringing Ferrocap back) is the app's.
+    pub fn deliver(r: Option<Img>, mon: (i32, i32, i32, i32), restore_main: bool) {
+        match r {
+            Some(img) => {
+                // Win+Shift+S with "copy only": straight to the clipboard, no editor (the Snip button in
+                // Ferrocap, which sets restore_main, still opens the editor)
+                if core().settings().snip_copy_only && !restore_main {
+                    copy_img(&img);
+                    core().toast(crate::app::ToastKind::Shot, "Copied to clipboard", format!("Snip {} × {}", img.w, img.h), None);
+                    return;
+                }
+                *RESULT.lock().unwrap() = Some((Some(img), mon, restore_main));
+                core().repaint();
+            }
+            None if restore_main => {
+                *RESULT.lock().unwrap() = Some((None, mon, true));
+                core().repaint();
+            }
+            None => {}
+        }
+    }
+
+    /// The overlay window is up (or about to be).
+    pub fn overlay_busy() -> bool {
+        crate::snipwin::is_open()
+    }
+
+    /// snip.log line for a snip made with the overlay window.
+    pub fn native_log(t0: Instant, shown_at: Option<f32>, frames: u32) {
+        let Some(t) = SNIP_TIMES.lock().unwrap().take() else { return };
+        let ev: Vec<String> = t.events.iter().map(|e| format!("{} {:.0}", e.0, e.1)).collect();
+        let open_s = t0.elapsed().as_secs_f32();
+        let line = format!(
+            "[{}] overlay window | steps: {} | grab {:.0} ms, on screen at {} ms | {} frames in {:.1} s
+",
+            sys::timestamp(),
+            ev.join(", "),
+            t.grab_ms,
+            shown_at.map(|v| format!("{v:.0}")).unwrap_or_else(|| "-".into()),
+            frames,
+            open_s
+        );
+        use std::io::Write as _;
+        let path = crate::settings::cache_dir().join("snip.log");
+        if std::fs::metadata(&path).map(|m| m.len() > 200_000).unwrap_or(false) {
+            let _ = std::fs::rename(&path, path.with_file_name("snip.old.log"));
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = f.write_all(line.as_bytes());
+        }
     }
 
     /// Freeze the monitor under the cursor and open the overlay. `delay_ms` lets our own window hide first.
@@ -11213,10 +14983,21 @@ mod snip {
             let (cx, cy) = sys::cursor_pos();
             let mons = sys::monitors();
             let m = mons.iter().copied().find(|m| cx >= m.x && cx < m.x + m.w && cy >= m.y && cy < m.y + m.h).unwrap_or(mons[0]);
-            if let Some((rgba, w, h)) = sys::grab_screen(m.x, m.y, m.w, m.h) {
-                let wins = sys::window_rects();
-                *PENDING.lock().unwrap() = Some(Pending { shot: Img { rgba, w, h }, mon: (m.x, m.y, m.w, m.h), wins, restore_main });
-                core().repaint();
+            let t0 = Instant::now();
+            if let Some((rgba, w, h)) = crate::prof::time("snip_grab", || sys::grab_screen(m.x, m.y, m.w, m.h)) {
+                let wins = crate::prof::time("snip_wins", sys::window_rects);
+                *SNIP_T0.lock().unwrap() = Some(t0);
+                *SNIP_TIMES.lock().unwrap() = Some(SnipTimes { start: t0, grab_ms: t0.elapsed().as_secs_f32() * 1000.0, frames: Vec::new(), events: Vec::new() });
+                if crate::procs::game_name().is_some() {
+                    snip_event("game running");
+                }
+                // Ferrocap's own overlay window; the old one (a window of the UI) if that isn't available
+                let job = crate::snipwin::Job { shot: Img { rgba, w, h }, mon: (m.x, m.y, m.w, m.h), wins, restore_main, hz: m.hz, t0 };
+                if let Err(job) = crate::snipwin::show(job) {
+                    *PENDING.lock().unwrap() = Some(Pending { shot: job.shot, mon: job.mon, wins: job.wins, restore_main: job.restore_main });
+                    core().repaint();
+                }
+
             }
         });
     }
@@ -11244,6 +15025,10 @@ mod snip {
         opened: Instant,
         ppp: f32,
         restore_main: bool,
+        /// Esc state last frame (Esc is also read globally, in case the overlay didn't get focus)
+        esc_was_down: bool,
+        got_focus: bool,
+        focus_asked: bool,
     }
 
     // ------------------------------------------------------------------ editor model
@@ -11406,17 +15191,22 @@ mod snip {
             self.overlay.is_some() || self.editor.is_some()
         }
 
+        pub fn overlay_open(&self) -> bool {
+            self.overlay.is_some()
+        }
+
         fn ppp(ctx: &egui::Context) -> f32 {
             ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or(ctx.pixels_per_point()).max(0.5)
         }
 
         pub fn poll(&mut self, ctx: &egui::Context) {
             if let Some(p) = PENDING.lock().unwrap().take() {
-                let tex = ctx.load_texture(
+                snip_event("poll");
+                let tex = crate::prof::time("snip_tex", || ctx.load_texture(
                     "snip-frozen",
                     egui::ColorImage::from_rgba_unmultiplied([p.shot.w as usize, p.shot.h as usize], &p.shot.rgba),
                     egui::TextureOptions::NEAREST,
-                );
+                ));
                 self.overlay = Some(Overlay {
                     shot: p.shot,
                     tex,
@@ -11427,7 +15217,28 @@ mod snip {
                     opened: Instant::now(),
                     ppp: Self::ppp(ctx),
                     restore_main: p.restore_main,
+                    // already down (pressed before the overlay opened) shouldn't count as a new press
+                    esc_was_down: sys::key_down(0x1B),
+                    got_focus: false,
+                    focus_asked: false,
                 });
+            }
+            if let Some((r, mon, restore_main)) = RESULT.lock().unwrap().take() {
+                if restore_main {
+                    // Go through start_reveal (draws off-screen with dark brush before moving on-screen)
+                    // instead of raw Visible(true), which flashed white.
+                    core().request_show();
+                }
+                if let Some(img) = r {
+                    if core().settings().copy_shot {
+                        copy_img(&img);
+                    }
+                    let title = format!("Snip {}", sys::timestamp().replace('_', " "));
+                    self.open_editor(ctx, img, title, mon, None);
+                    if let Some(e) = self.editor.as_mut() {
+                        e.flash = Some((if core().settings().copy_shot { "Copied to clipboard".into() } else { "Snip ready".into() }, Instant::now()));
+                    }
+                }
             }
             if let Some(path) = PENDING_FILE.lock().unwrap().take() {
                 if let Ok(img) = image::open(&path) {
@@ -11466,7 +15277,12 @@ mod snip {
 
         pub fn ui(&mut self, ctx: &egui::Context) {
             if self.overlay.is_some() {
-                self.overlay_ui(ctx);
+                let t = Instant::now();
+                crate::prof::time("snip_overlay_ui", || self.overlay_ui(ctx));
+                snip_times_frame(t.elapsed().as_secs_f32() * 1000.0);
+                if self.overlay.is_none() {
+                    snip_times_write();
+                }
             }
             if self.editor.is_some() {
                 self.editor_ui(ctx);
@@ -11487,23 +15303,52 @@ mod snip {
                 .with_taskbar(false)
                 .with_active(true)
                 .with_position(pos2(mx as f32 / o.ppp, my as f32 / o.ppp))
-                .with_inner_size([mw as f32 / o.ppp, mh as f32 / o.ppp]);
+                // 2 px taller than the monitor: a borderless window that exactly covers the screen makes
+                // Windows switch the display into fullscreen mode, which blinked black when the snip opened
+                // and closed. The extra pixels hang off the bottom edge.
+                .with_inner_size([mw as f32 / o.ppp, (mh as f32 + 2.0) / o.ppp]);
             let mut result: Option<Option<Img>> = None; // Some(None) = cancelled
-            let first = o.opened.elapsed() < Duration::from_millis(80);
             crate::safe_viewport(ctx, egui::ViewportId::from_hash_of("ferrocap-snip-overlay"), builder, |ui, _| {
-                if first {
-                    ui.ctx().send_viewport_cmd(ViewportCommand::Focus);
+                if let Some(t0) = SNIP_T0.lock().unwrap().take() {
+                    crate::prof::add("snip_open_total", t0.elapsed().as_secs_f64() * 1000.0);
                 }
+                crate::prof::add("snip_dt", ui.input(|i| i.unstable_dt) as f64 * 1000.0);
                 let p = pal();
                 let full = ui.max_rect();
                 let pt = ui.painter().clone();
                 let sx = o.shot.w as f32 / full.width(); // image px per point
                 let to_img = |q: Pos2| pos2((q.x - full.left()) * sx, (q.y - full.top()) * sx);
                 let to_scr = |q: Pos2| pos2(full.left() + q.x / sx, full.top() + q.y / sx);
-                pt.image(o.tex.id(), full, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+                // the screenshot at its exact size (the window is a touch taller than the monitor)
+                let shot_r = Rect::from_min_size(full.min, vec2(full.width(), o.shot.h as f32 / sx));
+                pt.image(o.tex.id(), shot_r, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
 
                 let resp = ui.interact(full, ui.id().with("snip-area"), Sense::click_and_drag());
                 let hover = ui.input(|i| i.pointer.hover_pos());
+                // Keep asking for keyboard focus until we have it (Windows can refuse while the window is
+                // still being uncloaked), and let Esc cancel even without focus: it used to leave the
+                // frozen screen stuck on top.
+                let focused = ui.input(|i| i.viewport().focused).unwrap_or(false);
+                // (from a helper thread, once: done here every frame, each try waited on the game and the
+                // snip ran at 2 fps whenever Windows refused)
+                if !focused && !o.focus_asked && sys::own_window_shown("Ferrocap snip") {
+                    o.focus_asked = true;
+                    std::thread::spawn(|| {
+                        for _ in 0..3 {
+                            sys::force_foreground("Ferrocap snip");
+                            std::thread::sleep(Duration::from_millis(120));
+                        }
+                    });
+                }
+                if focused && !o.got_focus {
+                    o.got_focus = true;
+                    snip_event("focused");
+                }
+                let esc_down = sys::key_down(0x1B);
+                if esc_down && !o.esc_was_down && !focused {
+                    result = Some(None);
+                }
+                o.esc_was_down = esc_down;
                 ui.input(|i| {
                     if i.key_pressed(Key::Escape) {
                         result = Some(None);
@@ -11675,9 +15520,10 @@ mod snip {
             });
 
             if let Some(r) = result {
+                crate::viewport_closed(egui::ViewportId::from_hash_of("ferrocap-snip-overlay"), "Ferrocap snip");
                 let o = self.overlay.take().unwrap();
                 if o.restore_main {
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    core().request_show();
                 }
                 if let Some(img) = r {
                     // Win+Shift+S with "copy only": straight to the clipboard, no editor (the Snip button
@@ -11719,7 +15565,7 @@ mod snip {
             let pos = pos2(mx as f32 / ppp + (mw as f32 / ppp - size.x) / 2.0, my as f32 / ppp + (mh as f32 / ppp - size.y) / 2.0);
             let builder = egui::ViewportBuilder::default()
                 .with_title("Ferrocap Snip")
-                .with_transparent(true)
+                .with_transparent(false)
                 .with_decorations(false)
                 .with_resizable(true)
                 .with_min_inner_size([980.0, 520.0])
@@ -11730,11 +15576,7 @@ mod snip {
                     egui::IconData { rgba, width, height }
                 }));
             let mut close = false;
-            let first = e.opened.elapsed() < Duration::from_millis(80);
             crate::safe_viewport(ctx, egui::ViewportId::from_hash_of("ferrocap-snip-editor"), builder, |ui, _| {
-                if first {
-                    ui.ctx().send_viewport_cmd(ViewportCommand::Focus);
-                }
                 if ui.input(|i| i.viewport().close_requested()) {
                     close = true;
                 }
@@ -11742,6 +15584,7 @@ mod snip {
             });
             if close {
                 self.editor = None;
+                crate::viewport_closed(egui::ViewportId::from_hash_of("ferrocap-snip-editor"), "Ferrocap Snip");
             }
         }
     }
@@ -11788,7 +15631,7 @@ mod snip {
         );
     }
 
-    fn copy_img(img: &Img) {
+    pub(crate) fn copy_img(img: &Img) {
         if let Ok(mut cb) = arboard::Clipboard::new() {
             let _ = cb.set_image(arboard::ImageData { width: img.w as usize, height: img.h as usize, bytes: img.rgba.clone().into() });
         }

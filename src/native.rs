@@ -1,0 +1,1690 @@
+//! Ferrocap's own capture pipeline (no ffmpeg in the live path).
+//!
+//!   game window / screen --(Windows.Graphics.Capture)--> BGRA texture
+//!     --(D3D11 video processor: scale + BGRA->NV12, on the GPU)--> NV12 texture
+//!     --(Media Foundation hardware H.264 encoder: NVENC / AMF / Quick Sync)--> H.264
+//!   WASAPI audio tracks --(Media Foundation AAC encoder)--> AAC
+//!   both --(our MPEG-TS muxer)--> the replay buffer (same stream format the old ffmpeg path produced,
+//!   so the ring buffer, clip saving, stitching and the recorder are unchanged)
+//!
+//! Every video frame keeps the time Windows composed it at. Only frames the game actually drew are
+//! encoded: nothing is padded to a fixed rate, so motion in the clip is spaced exactly like on screen.
+//! (The old path forced a constant frame rate, which repeated some frames and dropped others: the
+//! stutter in clips.) The frame rate setting is a cap: a game drawing faster is thinned out evenly.
+
+use std::collections::VecDeque;
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use windows::Foundation::TypedEventHandler;
+use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Graphics::SizeInt32;
+use windows::Win32::Foundation::{HMODULE, HWND, RECT};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::core::{IInspectable, Interface};
+
+use crate::audio;
+
+// ------------------------------------------------------------------------------------------ clock
+
+/// Now, in 100 ns units of the performance counter (the same clock capture frames are stamped with).
+pub fn now_100ns() -> i64 {
+    let (mut c, mut f) = (0i64, 0i64);
+    unsafe {
+        let _ = windows::Win32::System::Performance::QueryPerformanceCounter(&mut c);
+        let _ = windows::Win32::System::Performance::QueryPerformanceFrequency(&mut f);
+    }
+    if f == 0 {
+        return 0;
+    }
+    ((c as i128 * 10_000_000) / f as i128) as i64
+}
+
+fn log_line(s: &str) {
+    use std::io::Write;
+    let p = crate::settings::cache_dir().join("capture.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        let _ = writeln!(f, "[native] {s}");
+    }
+}
+
+fn com_init() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+}
+
+fn mf_start() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        com_init();
+        let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+    });
+}
+
+// ------------------------------------------------------------------------------------------ public
+
+pub struct Params {
+    /// game window to capture, or None for the monitor
+    pub hwnd: Option<isize>,
+    pub monitor: (i32, i32, i32, i32),
+    /// output size (even)
+    pub w: u32,
+    pub h: u32,
+    pub fps: u32,
+    pub kbps: u32,
+    pub quality: crate::settings::Quality,
+    pub cursor: bool,
+    pub audio: Vec<(audio::Source, String)>,
+    /// keep exactly this frame size (a recording is running: a new size would start a new file); the
+    /// picture is fitted in with black bars instead
+    pub fixed: Option<(u32, u32)>,
+}
+
+#[derive(Clone)]
+pub struct TrackLevel {
+    pub name: String,
+    pub level: Arc<AtomicU32>,
+    pub live: Arc<AtomicBool>,
+}
+
+/// A running capture. Read the transport stream from `reader`; it ends (EOF) when the capture stops.
+pub struct Session {
+    pub reader: Option<TsReader>,
+    /// why it stopped, when it failed
+    pub err: Arc<Mutex<Option<String>>>,
+    pub stop: Arc<AtomicBool>,
+    pub encoder: String,
+    pub tracks: Vec<String>,
+    pub levels: Vec<TrackLevel>,
+    pub frames: Arc<AtomicU64>,
+    /// the clip's frame size (for a window: the size the game draws at)
+    pub w: u32,
+    pub h: u32,
+    _keep: Keep,
+}
+
+struct Keep {
+    session: Option<GraphicsCaptureSession>,
+    pool: Option<Direct3D11CaptureFramePool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Keep {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(s) = self.session.take() {
+            let _ = s.Close();
+        }
+        if let Some(p) = self.pool.take() {
+            let _ = p.Close();
+        }
+        for t in self.threads.drain(..) {
+            // never hang the caller on a stuck driver call
+            let t0 = Instant::now();
+            while !t.is_finished() && t0.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if t.is_finished() {
+                let _ = t.join();
+            }
+        }
+    }
+}
+
+pub struct TsReader {
+    rx: Receiver<Vec<u8>>,
+    cur: Vec<u8>,
+    pos: usize,
+}
+
+impl Read for TsReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.pos >= self.cur.len() {
+            match self.rx.recv() {
+                Ok(v) => {
+                    self.cur = v;
+                    self.pos = 0;
+                }
+                Err(_) => return Ok(0),
+            }
+        }
+        let n = buf.len().min(self.cur.len() - self.pos);
+        buf[..n].copy_from_slice(&self.cur[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+/// Is the native pipeline usable on this PC (a hardware H.264 encoder exists)? Cached.
+pub fn available() -> Option<String> {
+    static R: Mutex<Option<Option<String>>> = Mutex::new(None);
+    let mut g = R.lock().unwrap();
+    if let Some(r) = g.clone() {
+        return r;
+    }
+    mf_start();
+    let r = adapters().into_iter().find_map(|a| hw_encoders(&a).into_iter().next().map(|_| vendor_label(&a)));
+    *g = Some(r.clone());
+    r
+}
+
+fn vendor_label(a: &IDXGIAdapter1) -> String {
+    let id = unsafe { a.GetDesc1() }.map(|d| d.VendorId).unwrap_or(0);
+    match id {
+        0x10DE => "native_nvenc",
+        0x1002 | 0x1022 => "native_amf",
+        0x8086 => "native_qsv",
+        _ => "native_gpu",
+    }
+    .to_string()
+}
+
+// ------------------------------------------------------------------------------------------ GPU
+
+fn adapters() -> Vec<IDXGIAdapter1> {
+    let mut v = Vec::new();
+    unsafe {
+        let Ok(f) = CreateDXGIFactory1::<IDXGIFactory1>() else { return v };
+        let mut i = 0;
+        while let Ok(a) = f.EnumAdapters1(i) {
+            i += 1;
+            if let Ok(d) = a.GetDesc1() {
+                if d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                    continue;
+                }
+            }
+            v.push(a);
+        }
+    }
+    v
+}
+
+/// The adapter that drives the monitor containing (x, y), first; then the others.
+fn adapters_for_point(x: i32, y: i32) -> Vec<IDXGIAdapter1> {
+    let mut all = adapters();
+    let pos = all.iter().position(|a| unsafe {
+        let mut j = 0;
+        while let Ok(o) = a.EnumOutputs(j) {
+            j += 1;
+            if let Ok(d) = o.GetDesc() {
+                let r = d.DesktopCoordinates;
+                if x >= r.left && x < r.right && y >= r.top && y < r.bottom {
+                    return true;
+                }
+            }
+        }
+        false
+    });
+    if let Some(p) = pos {
+        let a = all.remove(p);
+        all.insert(0, a);
+    }
+    all
+}
+
+fn luid_of(a: &IDXGIAdapter1) -> u64 {
+    let d = unsafe { a.GetDesc1() }.unwrap_or_default();
+    ((d.AdapterLuid.HighPart as u32 as u64) << 32) | d.AdapterLuid.LowPart as u64
+}
+
+/// Hardware H.264 encoders on this adapter (NV12 in).
+fn hw_encoders(a: &IDXGIAdapter1) -> Vec<IMFActivate> {
+    let mut out = Vec::new();
+    unsafe {
+        let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
+        let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
+        let mut attrs: Option<IMFAttributes> = None;
+        if MFCreateAttributes(&mut attrs, 1).is_err() {
+            return out;
+        }
+        let Some(attrs) = attrs else { return out };
+        let d = a.GetDesc1().unwrap_or_default();
+        let luid_bytes: [u8; 8] = {
+            let mut b = [0u8; 8];
+            b[..4].copy_from_slice(&d.AdapterLuid.LowPart.to_le_bytes());
+            b[4..].copy_from_slice(&d.AdapterLuid.HighPart.to_le_bytes());
+            b
+        };
+        let _ = attrs.SetBlob(&MFT_ENUM_ADAPTER_LUID, &luid_bytes);
+        let mut arr: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut n = 0u32;
+        let flags = MFT_ENUM_FLAG(MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0);
+        if MFTEnum2(MFT_CATEGORY_VIDEO_ENCODER, flags, Some(&input), Some(&output), &attrs, &mut arr, &mut n).is_ok() && !arr.is_null() {
+            for i in 0..n as usize {
+                if let Some(x) = (*arr.add(i)).take() {
+                    out.push(x);
+                }
+            }
+            CoTaskMemFree(Some(arr as _));
+        }
+    }
+    out
+}
+
+struct Gpu {
+    device: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    vdev: ID3D11VideoDevice,
+    vctx: ID3D11VideoContext,
+    winrt: IDirect3DDevice,
+}
+
+// all D3D11 use is serialized by `Conv`'s mutex and the multithread-protected device
+unsafe impl Send for Gpu {}
+unsafe impl Sync for Gpu {}
+
+fn make_gpu(a: &IDXGIAdapter1) -> windows::core::Result<Gpu> {
+    unsafe {
+        let mut device = None;
+        let mut ctx = None;
+        D3D11CreateDevice(
+            a,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut ctx),
+        )?;
+        let device: ID3D11Device = device.unwrap();
+        let ctx: ID3D11DeviceContext = ctx.unwrap();
+        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+            let _ = mt.SetMultithreadProtected(true);
+        }
+        let vdev: ID3D11VideoDevice = device.cast()?;
+        let vctx: ID3D11VideoContext = ctx.cast()?;
+        let dxgi: IDXGIDevice = device.cast()?;
+        // keep capture & NV12 conversion behind the game's 3D render queue on the GPU scheduler
+        let _ = dxgi.SetGPUThreadPriority(-2);
+        let insp: IInspectable = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?;
+        let winrt: IDirect3DDevice = insp.cast()?;
+        Ok(Gpu { device, ctx, vdev, vctx, winrt })
+    }
+}
+
+// ------------------------------------------------------------------------------------------ convert
+
+const POOL: usize = 6;
+
+/// BGRA capture frames -> NV12 pool textures (scaled to fit, centered, black bars), on the GPU.
+struct Conv {
+    gpu: Arc<Gpu>,
+    w: u32,
+    h: u32,
+    pool: Vec<ID3D11Texture2D>,
+    /// per input size: (in_w, in_h, enumerator, processor, output views)
+    vp: Option<(u32, u32, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor, Vec<ID3D11VideoProcessorOutputView>)>,
+    /// copy target + cached input view when the capture texture can't be read by the video processor directly
+    staging: Option<(u32, u32, ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
+    fps: u32,
+    /// input views of the capture's own textures (it cycles through a few), made once each. A view keeps
+    /// its texture alive, so a cached address can't be reused by a different texture.
+    views_in: Vec<(usize, ID3D11VideoProcessorInputView)>,
+}
+
+unsafe impl Send for Conv {}
+
+impl Conv {
+    fn new(gpu: Arc<Gpu>, w: u32, h: u32, fps: u32) -> windows::core::Result<Self> {
+        let mut pool = Vec::new();
+        for _ in 0..POOL {
+            let mut desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut t = None;
+            unsafe {
+                if gpu.device.CreateTexture2D(&desc, None, Some(&mut t)).is_err() {
+                    desc.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
+                    gpu.device.CreateTexture2D(&desc, None, Some(&mut t))?;
+                }
+            }
+            pool.push(t.unwrap());
+        }
+        Ok(Self { gpu, w, h, pool, vp: None, staging: None, fps, views_in: Vec::new() })
+    }
+
+    fn setup(&mut self, iw: u32, ih: u32) -> windows::core::Result<()> {
+        if matches!(&self.vp, Some((w, h, ..)) if *w == iw && *h == ih) {
+            return Ok(());
+        }
+        unsafe {
+            let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputFrameRate: DXGI_RATIONAL { Numerator: self.fps, Denominator: 1 },
+                InputWidth: iw,
+                InputHeight: ih,
+                OutputFrameRate: DXGI_RATIONAL { Numerator: self.fps, Denominator: 1 },
+                OutputWidth: self.w,
+                OutputHeight: self.h,
+                Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+            };
+            let en = self.gpu.vdev.CreateVideoProcessorEnumerator(&desc)?;
+            let vp = self.gpu.vdev.CreateVideoProcessor(&en, 0)?;
+            let mut views = Vec::new();
+            for t in &self.pool {
+                let od = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                    ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
+                };
+                let mut v = None;
+                self.gpu.vdev.CreateVideoProcessorOutputView(t, &en, &od, Some(&mut v))?;
+                views.push(v.unwrap());
+            }
+            let vctx = &self.gpu.vctx;
+            // fit, keep aspect, center
+            let (ow, oh) = (self.w as f64, self.h as f64);
+            let k = (ow / iw as f64).min(oh / ih as f64);
+            let (dw, dh) = (((iw as f64 * k).round() as i32) & !1, ((ih as f64 * k).round() as i32) & !1);
+            let (dx, dy) = (((self.w as i32 - dw) / 2) & !1, ((self.h as i32 - dh) / 2) & !1);
+            let src = RECT { left: 0, top: 0, right: iw as i32, bottom: ih as i32 };
+            let dst = RECT { left: dx, top: dy, right: dx + dw, bottom: dy + dh };
+            let full = RECT { left: 0, top: 0, right: self.w as i32, bottom: self.h as i32 };
+            vctx.VideoProcessorSetStreamFrameFormat(&vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+            vctx.VideoProcessorSetStreamSourceRect(&vp, 0, true, Some(&src));
+            vctx.VideoProcessorSetStreamDestRect(&vp, 0, true, Some(&dst));
+            vctx.VideoProcessorSetOutputTargetRect(&vp, true, Some(&full));
+            vctx.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
+            // black as RGB: given as YCbCr, NVIDIA's driver read it as RGB (16, 128, 128) and the bars
+            // around a picture that didn't fill the frame came out teal
+            let black = D3D11_VIDEO_COLOR { Anonymous: D3D11_VIDEO_COLOR_0 { RGBA: D3D11_VIDEO_COLOR_RGBA { R: 0.0, G: 0.0, B: 0.0, A: 1.0 } } };
+            vctx.VideoProcessorSetOutputBackgroundColor(&vp, false, &black);
+            if let Ok(v1) = vctx.cast::<ID3D11VideoContext1>() {
+                v1.VideoProcessorSetStreamColorSpace1(&vp, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+                v1.VideoProcessorSetOutputColorSpace1(&vp, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+            } else {
+                // RGB full range in, BT.709 studio range out
+                let cs_in = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
+                let cs_out = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0b10 }; // YCbCr_Matrix = BT.709
+                vctx.VideoProcessorSetStreamColorSpace(&vp, 0, &cs_in);
+                vctx.VideoProcessorSetOutputColorSpace(&vp, &cs_out);
+            }
+            // Paint every frame black first. The area outside the picture (bars, when the game's picture
+            // doesn't fill the frame) is only the video processor's "background", and some drivers (seen on
+            // AMD) never paint it: the bars came out teal (an empty frame). Never written again after this.
+            {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: 16,
+                    Height: 16,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let px = vec![0u8, 0, 0, 255].repeat(16 * 16);
+                let init = D3D11_SUBRESOURCE_DATA { pSysMem: px.as_ptr() as _, SysMemPitch: 16 * 4, SysMemSlicePitch: 0 };
+                let mut t = None;
+                if self.gpu.device.CreateTexture2D(&desc, Some(&init), Some(&mut t)).is_ok() {
+                    let t = t.unwrap();
+                    let ivd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                        FourCC: 0,
+                        ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } },
+                    };
+                    let mut iv = None;
+                    if self.gpu.vdev.CreateVideoProcessorInputView(&t, &en, &ivd, Some(&mut iv)).is_ok() {
+                        let small = RECT { left: 0, top: 0, right: 16, bottom: 16 };
+                        vctx.VideoProcessorSetStreamSourceRect(&vp, 0, true, Some(&small));
+                        vctx.VideoProcessorSetStreamDestRect(&vp, 0, true, Some(&full));
+                        for v in &views {
+                            let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                                Enable: true.into(),
+                                pInputSurface: std::mem::ManuallyDrop::new(iv.clone()),
+                                ..Default::default()
+                            };
+                            let streams = [stream];
+                            let _ = vctx.VideoProcessorBlt(&vp, v, 0, &streams);
+                            let [mut st] = streams;
+                            std::mem::ManuallyDrop::drop(&mut st.pInputSurface);
+                        }
+                        vctx.VideoProcessorSetStreamSourceRect(&vp, 0, true, Some(&src));
+                        vctx.VideoProcessorSetStreamDestRect(&vp, 0, true, Some(&dst));
+                    }
+                }
+            }
+            self.vp = Some((iw, ih, en, vp, views));
+            self.views_in.clear();
+            self.staging = None;
+        }
+        Ok(())
+    }
+
+    /// Convert `tex` (the region iw x ih of it) into pool slot `slot`.
+    fn convert(&mut self, tex: &ID3D11Texture2D, iw: u32, ih: u32, slot: usize) -> windows::core::Result<()> {
+        self.setup(iw, ih)?;
+        unsafe {
+            let (_, _, en, vp, views) = self.vp.as_ref().unwrap();
+            let ivd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } },
+            };
+            let mut iv = None;
+            let key = tex.as_raw() as usize;
+            if let Some((_, v)) = self.views_in.iter().find(|(k, _)| *k == key) {
+                iv = Some(v.clone());
+            }
+            let src: ID3D11Texture2D = if iv.is_some() {
+                tex.clone()
+            } else if self.gpu.vdev.CreateVideoProcessorInputView(tex, en, &ivd, Some(&mut iv)).is_ok() {
+                if self.views_in.len() >= 8 {
+                    self.views_in.clear();
+                }
+                if let Some(v) = &iv {
+                    self.views_in.push((key, v.clone()));
+                }
+                tex.clone()
+            } else {
+                // capture texture not usable as video input: copy into one that is (with cached view)
+                let mut d = D3D11_TEXTURE2D_DESC::default();
+                tex.GetDesc(&mut d);
+                if !matches!(&self.staging, Some((w, h, _, _)) if *w == d.Width && *h == d.Height) {
+                    let nd = D3D11_TEXTURE2D_DESC {
+                        Width: d.Width,
+                        Height: d.Height,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                        CPUAccessFlags: 0,
+                        MiscFlags: 0,
+                    };
+                    let mut t = None;
+                    self.gpu.device.CreateTexture2D(&nd, None, Some(&mut t))?;
+                    let t = t.unwrap();
+                    let mut sv = None;
+                    self.gpu.vdev.CreateVideoProcessorInputView(&t, en, &ivd, Some(&mut sv))?;
+                    self.staging = Some((d.Width, d.Height, t, sv.unwrap()));
+                }
+                let (_, _, st, sv) = self.staging.as_ref().unwrap();
+                self.gpu.ctx.CopyResource(st, tex);
+                iv = Some(sv.clone());
+                st.clone()
+            };
+            let _ = src;
+            let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: true.into(),
+                pInputSurface: std::mem::ManuallyDrop::new(iv),
+                ..Default::default()
+            };
+            let streams = [stream];
+            let r = self.gpu.vctx.VideoProcessorBlt(vp, &views[slot], 0, &streams);
+            let [mut s] = streams;
+            std::mem::ManuallyDrop::drop(&mut s.pInputSurface);
+            r
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------ TS mux
+
+const PMT_PID: u16 = 0x1000;
+const VIDEO_PID: u16 = 0x100;
+const AUDIO_PID: u16 = 0x101;
+/// added to every timestamp so audio that starts a little before the first frame never goes below 0
+const PTS_BASE: i64 = 90_000 * 2;
+
+fn crc32(d: &[u8]) -> u32 {
+    let mut c = 0xFFFF_FFFFu32;
+    for &b in d {
+        c ^= (b as u32) << 24;
+        for _ in 0..8 {
+            c = if c & 0x8000_0000 != 0 { (c << 1) ^ 0x04C1_1DB7 } else { c << 1 };
+        }
+    }
+    c
+}
+
+pub struct Mux {
+    tx: Sender<Vec<u8>>,
+    cc: std::collections::HashMap<u16, u8>,
+    audio_tracks: usize,
+    epoch: i64,
+    out: Vec<u8>,
+}
+
+impl Mux {
+    fn new(tx: Sender<Vec<u8>>, audio_tracks: usize, epoch: i64) -> Self {
+        Self { tx, cc: Default::default(), audio_tracks, epoch, out: Vec::with_capacity(256 * 1024) }
+    }
+
+    /// 100 ns clock -> 90 kHz stream time
+    fn pts(&self, t: i64) -> u64 {
+        ((t - self.epoch) * 9 / 1000 + PTS_BASE).max(0) as u64
+    }
+
+    fn next_cc(&mut self, pid: u16) -> u8 {
+        let c = self.cc.entry(pid).or_insert(15);
+        *c = (*c + 1) & 15;
+        *c
+    }
+
+    fn psi(&mut self, pid: u16, section: &[u8]) {
+        let mut p = [0xFFu8; 188];
+        p[0] = 0x47;
+        p[1] = 0x40 | (pid >> 8) as u8;
+        p[2] = pid as u8;
+        p[3] = 0x10 | self.next_cc(pid);
+        p[4] = 0; // pointer field
+        p[5..5 + section.len()].copy_from_slice(section);
+        self.out.extend_from_slice(&p);
+    }
+
+    fn tables(&mut self) {
+        // PAT
+        let mut s = vec![0x00, 0xB0, 0, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xE0 | (PMT_PID >> 8) as u8, PMT_PID as u8];
+        let len = s.len() - 3 + 4;
+        s[1] = 0xB0 | (len >> 8) as u8;
+        s[2] = len as u8;
+        let c = crc32(&s);
+        s.extend_from_slice(&c.to_be_bytes());
+        self.psi(0, &s);
+        // PMT
+        let mut s = vec![0x02, 0xB0, 0, 0x00, 0x01, 0xC1, 0x00, 0x00, 0xE0 | (VIDEO_PID >> 8) as u8, VIDEO_PID as u8, 0xF0, 0x00];
+        s.extend_from_slice(&[0x1B, 0xE0 | (VIDEO_PID >> 8) as u8, VIDEO_PID as u8, 0xF0, 0x00]);
+        for i in 0..self.audio_tracks {
+            let pid = AUDIO_PID + i as u16;
+            s.extend_from_slice(&[0x0F, 0xE0 | (pid >> 8) as u8, pid as u8, 0xF0, 0x00]);
+        }
+        let len = s.len() - 3 + 4;
+        s[1] = 0xB0 | (len >> 8) as u8;
+        s[2] = len as u8;
+        let c = crc32(&s);
+        s.extend_from_slice(&c.to_be_bytes());
+        self.psi(PMT_PID, &s);
+    }
+
+    fn pes(&mut self, pid: u16, sid: u8, pts: u64, data: &[u8], key: bool, pcr: Option<u64>) {
+        let plen = 3 + 5 + data.len();
+        let len_bytes = if sid >= 0xE0 || plen > 0xFFFF { [0, 0] } else { (plen as u16).to_be_bytes() };
+        let v = pts & ((1 << 33) - 1);
+        let h: [u8; 14] = [
+            0,
+            0,
+            1,
+            sid,
+            len_bytes[0],
+            len_bytes[1],
+            0x84,
+            0x80,
+            5,
+            0x21 | (((v >> 30) & 7) as u8) << 1,
+            (v >> 22) as u8,
+            ((((v >> 15) & 0x7F) as u8) << 1) | 1,
+            (v >> 7) as u8,
+            (((v & 0x7F) as u8) << 1) | 1,
+        ];
+
+        let total = h.len() + data.len();
+        let mut pos = 0usize; // into (h ++ data)
+        let mut first = true;
+        // stack buffer for adaptation field — zero heap allocations inside the 188-byte packet loop
+        let mut af = [0xFFu8; 184];
+        while pos < total {
+            let mut p = [0u8; 188];
+            p[0] = 0x47;
+            p[1] = if first { 0x40 } else { 0 } | (pid >> 8) as u8;
+            p[2] = pid as u8;
+            let cc = self.next_cc(pid);
+            let mut af_len = 0usize;
+            if first && (key || pcr.is_some()) {
+                let mut flags = 0u8;
+                if key {
+                    flags |= 0x40;
+                }
+                if pcr.is_some() {
+                    flags |= 0x10;
+                }
+                af[0] = flags;
+                af_len = 1;
+                if let Some(b) = pcr {
+                    let b = b & ((1 << 33) - 1);
+                    af[1] = (b >> 25) as u8;
+                    af[2] = (b >> 17) as u8;
+                    af[3] = (b >> 9) as u8;
+                    af[4] = (b >> 1) as u8;
+                    af[5] = (((b & 1) as u8) << 7) | 0x7E;
+                    af[6] = 0;
+                    af_len = 7;
+                }
+            }
+            let left = total - pos;
+            let mut af_total = if af_len == 0 { 0 } else { 1 + af_len };
+            if 184 - af_total > left {
+                let need = 184 - left;
+                if af_len == 0 && need >= 2 {
+                    af[0] = 0;
+                    af_len = 1;
+                }
+                let fill_to = need.saturating_sub(1);
+                if fill_to > af_len {
+                    af[af_len..fill_to].fill(0xFF);
+                }
+                af_total = need;
+            }
+            let i = if af_total > 0 {
+                p[3] = 0x30 | cc;
+                p[4] = (af_total - 1) as u8;
+                p[5..5 + (af_total - 1)].copy_from_slice(&af[..af_total - 1]);
+                4 + af_total
+            } else {
+                p[3] = 0x10 | cc;
+                4
+            };
+            let n = (188 - i).min(left);
+            if pos < h.len() {
+                let h_take = (h.len() - pos).min(n);
+                p[i..i + h_take].copy_from_slice(&h[pos..pos + h_take]);
+                if n > h_take {
+                    let d_take = n - h_take;
+                    p[i + h_take..i + n].copy_from_slice(&data[..d_take]);
+                }
+            } else {
+                let d_off = pos - h.len();
+                p[i..i + n].copy_from_slice(&data[d_off..d_off + n]);
+            }
+            pos += n;
+            self.out.extend_from_slice(&p);
+            first = false;
+        }
+    }
+
+    fn video(&mut self, t: i64, data: &[u8], key: bool) {
+        if key {
+            self.tables();
+        }
+        let pts = self.pts(t);
+        // the program clock runs 0.7 s behind the video, so audio stamped slightly earlier still fits
+        let pcr = pts.saturating_sub(63_000);
+        self.pes(VIDEO_PID, 0xE0, pts, data, key, Some(pcr));
+        self.flush();
+    }
+
+    fn audio(&mut self, track: usize, t: i64, adts: &[u8]) {
+        let pts = self.pts(t);
+        self.pes(AUDIO_PID + track as u16, 0xC0, pts, adts, false, None);
+        if self.out.len() > 32 * 1024 {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if !self.out.is_empty() {
+            let _ = self.tx.send(std::mem::replace(&mut self.out, Vec::with_capacity(64 * 1024)));
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------ H.264
+
+/// Keyframe distance in frames: half a second at the full frame rate. Frames only come when the game
+/// draws, so at a lower real rate the distance in time grows; forced keyframes (below) keep it at most
+/// about a second where the encoder supports that.
+fn gop_frames(fps: u32) -> u32 {
+    (fps / 2).clamp(15, 90)
+}
+
+fn set_codec<T: Into<VARIANT>>(api: &ICodecAPI, g: &windows::core::GUID, v: T) -> bool {
+    let v: VARIANT = v.into();
+    unsafe { api.SetValue(g, &v).is_ok() }
+}
+
+struct VideoEnc {
+    mft: IMFTransform,
+    events: IMFMediaEventGenerator,
+    codec: Option<ICodecAPI>,
+    _mgr: IMFDXGIDeviceManager,
+    seq_header: Vec<u8>,
+}
+
+unsafe impl Send for VideoEnc {}
+
+fn video_type(out: bool, w: u32, h: u32, fps: u32, bps: u32) -> windows::core::Result<IMFMediaType> {
+    unsafe {
+        let t = MFCreateMediaType()?;
+        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        t.SetGUID(&MF_MT_SUBTYPE, if out { &MFVideoFormat_H264 } else { &MFVideoFormat_NV12 })?;
+        t.SetUINT64(&MF_MT_FRAME_SIZE, ((w as u64) << 32) | h as u64)?;
+        t.SetUINT64(&MF_MT_FRAME_RATE, ((fps as u64) << 32) | 1)?;
+        t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
+        t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        let _ = t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+        let _ = t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+        let _ = t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+        let _ = t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+        if out {
+            t.SetUINT32(&MF_MT_AVG_BITRATE, bps)?;
+            t.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+        }
+        Ok(t)
+    }
+}
+
+impl VideoEnc {
+    fn new(act: &IMFActivate, gpu: &Gpu, w: u32, h: u32, fps: u32, kbps: u32, q: crate::settings::Quality) -> windows::core::Result<Self> {
+        use crate::settings::Quality;
+        unsafe {
+            let mft: IMFTransform = act.ActivateObject()?;
+            let attrs = mft.GetAttributes()?;
+            if attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0 {
+                attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+            }
+            let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+            let mut token = 0u32;
+            let mut mgr = None;
+            MFCreateDXGIDeviceManager(&mut token, &mut mgr)?;
+            let mgr = mgr.unwrap();
+            mgr.ResetDevice(&gpu.device, token)?;
+            mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.as_raw() as usize)?;
+
+            let bps = kbps.saturating_mul(1000);
+            let codec = mft.cast::<ICodecAPI>().ok();
+            let px_rate = w as f64 * h as f64 * fps as f64 / 1e6;
+            // Keep QualityVsSpeed in single-pass dedicated encoder silicon territory so NVENC/AMF/QSV
+            // never launch heavy 3D shader/CUDA multipass work that steals game FPS.
+            let mut qs: u32 = match q {
+                Quality::Low => 15,
+                Quality::Balanced => 33,
+                Quality::High => 50,
+                Quality::Ultra => 65,
+            };
+            if px_rate > 560.0 {
+                qs = qs.min(15);
+            } else if px_rate > 260.0 {
+                qs = qs.min(33);
+            }
+            // the quality floor (like the old path's constant-quality target): easy scenes stop here
+            // instead of spending the whole bitrate
+            let min_qp: u32 = match q {
+                Quality::Low => 26,
+                Quality::Balanced => 22,
+                Quality::High => 18,
+                Quality::Ultra => 15,
+            };
+            let apply = |c: &ICodecAPI| -> String {
+                let mut failed = Vec::new();
+                let mut chk = |name: &str, ok: bool| {
+                    if !ok {
+                        failed.push(name.to_string());
+                    }
+                };
+                // peak-constrained VBR: the bitrate from the quality setting, peaks up to 1.5x
+                chk("rc", set_codec(c, &CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32));
+                chk("mean", set_codec(c, &CODECAPI_AVEncCommonMeanBitRate, bps));
+                chk("max", set_codec(c, &CODECAPI_AVEncCommonMaxBitRate, bps.saturating_add(bps / 2)));
+                chk("lowlat", set_codec(c, &CODECAPI_AVLowLatencyMode, true));
+                chk("bframes", set_codec(c, &CODECAPI_AVEncMPVDefaultBPictureCount, 0u32));
+                chk("gop", set_codec(c, &CODECAPI_AVEncMPVGOPSize, gop_frames(fps)));
+                chk("speed", set_codec(c, &CODECAPI_AVEncCommonQualityVsSpeed, qs));
+                chk("minqp", set_codec(c, &CODECAPI_AVEncVideoMinQP, min_qp));
+                failed.join(",")
+            };
+            let before = codec.as_ref().map(apply).unwrap_or_default();
+            mft.SetOutputType(0, &video_type(true, w, h, fps, bps)?, 0)?;
+            let after = codec.as_ref().map(apply).unwrap_or_default();
+            let force_ok = codec.as_ref().map(|c| c.IsSupported(&CODECAPI_AVEncVideoForceKeyFrame).is_ok()).unwrap_or(false);
+            log_line(&format!("encoder settings not taken: before types [{before}] after [{after}]; force keyframe supported: {force_ok}"));
+            // the input type: the encoder's own NV12 offer when it has one, else ours
+            let mut set_in = false;
+            let mut i = 0;
+            while let Ok(t) = mft.GetInputAvailableType(0, i) {
+                i += 1;
+                if t.GetGUID(&MF_MT_SUBTYPE).ok() == Some(MFVideoFormat_NV12) {
+                    let _ = t.SetUINT64(&MF_MT_FRAME_SIZE, ((w as u64) << 32) | h as u64);
+                    let _ = t.SetUINT64(&MF_MT_FRAME_RATE, ((fps as u64) << 32) | 1);
+                    if mft.SetInputType(0, &t, 0).is_ok() {
+                        set_in = true;
+                        break;
+                    }
+                }
+            }
+            if !set_in {
+                mft.SetInputType(0, &video_type(false, w, h, fps, bps)?, 0)?;
+            }
+            let seq_header = mft
+                .GetOutputCurrentType(0)
+                .ok()
+                .and_then(|t| {
+                    let n = t.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER).ok()?;
+                    let mut b = vec![0u8; n as usize];
+                    t.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut b, None).ok()?;
+                    Some(b)
+                })
+                .unwrap_or_default();
+            mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            let events: IMFMediaEventGenerator = mft.cast()?;
+            Ok(Self { mft, events, codec, _mgr: mgr, seq_header })
+        }
+    }
+}
+
+fn has_sps(d: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 4 < d.len() {
+        if d[i] == 0 && d[i + 1] == 0 && (d[i + 2] == 1 || (d[i + 2] == 0 && d[i + 3] == 1)) {
+            let at = if d[i + 2] == 1 { i + 3 } else { i + 4 };
+            if at < d.len() && d[at] & 0x1F == 7 {
+                return true;
+            }
+            i = at;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// A frame ready for the encoder: pool slot + capture time (100 ns).
+struct Frame {
+    slot: usize,
+    t: i64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_loop(enc: VideoEnc, pool: Vec<ID3D11Texture2D>, rx: Receiver<Frame>, mux: Arc<Mutex<Mux>>, stop: Arc<AtomicBool>, inflight: Arc<AtomicU32>, fps: u32, frames: Arc<AtomicU64>, err: Arc<Mutex<Option<String>>>) {
+    com_init();
+    let dur = 10_000_000 / fps.max(1) as i64;
+    let mut last: Option<(usize, i64)> = None;
+    let mut last_key: i64 = i64::MIN;
+    let mut force_logged = false;
+    let mut idle_since = Instant::now();
+    let mut sps_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let fail = |e: String| {
+        log_line(&e);
+        *err.lock().unwrap() = Some(e);
+    };
+    'outer: while !stop.load(Ordering::Relaxed) {
+        let ev = match unsafe { enc.events.GetEvent(MF_EVENT_FLAG_NONE) } {
+            Ok(e) => e,
+            Err(e) => {
+                fail(format!("encoder event: {e}"));
+                break;
+            }
+        };
+        let ty = unsafe { ev.GetType() }.unwrap_or(0) as i32;
+        if ty == METransformNeedInput.0 {
+            // wait for the next frame; with a still picture (nothing new drawn) repeat the last one every
+            // 250 ms so players and editors never see a hole in the stream
+            let f = loop {
+                if stop.load(Ordering::Relaxed) {
+                    break 'outer;
+                }
+                match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(f) => {
+                        idle_since = Instant::now();
+                        break f;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        if let Some((slot, t)) = last {
+                            if idle_since.elapsed() >= Duration::from_millis(250) {
+                                idle_since = Instant::now();
+                                let now = now_100ns().max(t + dur);
+                                inflight.fetch_add(1, Ordering::SeqCst);
+                                break Frame { slot, t: now };
+                            }
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break 'outer,
+                }
+            };
+            let r: windows::core::Result<()> = (|| unsafe {
+                let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &pool[f.slot], 0, false)?;
+                if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
+                    if let Ok(n) = b2.GetContiguousLength() {
+                        let _ = buf.SetCurrentLength(n);
+                    }
+                }
+                let s = MFCreateSample()?;
+                s.AddBuffer(&buf)?;
+                s.SetSampleTime(f.t)?;
+                s.SetSampleDuration(dur)?;
+                // a keyframe at least every second of real time (the clip buffer is cut at keyframes)
+                if f.t - last_key >= 10_000_000 {
+                    if let Some(c) = &enc.codec {
+                        let ok = set_codec(c, &CODECAPI_AVEncVideoForceKeyFrame, 1u32);
+                        if !ok && !force_logged {
+                            force_logged = true;
+                            log_line("force keyframe refused");
+                        }
+                    }
+                    last_key = f.t;
+                }
+                enc.mft.ProcessInput(0, &s, 0)
+            })();
+            last = Some((f.slot, f.t));
+            if let Err(e) = r {
+                inflight.fetch_sub(1, Ordering::SeqCst);
+                fail(format!("encoder input: {e}"));
+                break;
+            }
+        } else if ty == METransformHaveOutput.0 {
+            let mut out = MFT_OUTPUT_DATA_BUFFER { dwStreamID: 0, ..Default::default() };
+            let mut status = 0u32;
+            let r = unsafe { enc.mft.ProcessOutput(0, std::slice::from_mut(&mut out), &mut status) };
+            let sample = unsafe { std::mem::ManuallyDrop::take(&mut out.pSample) };
+            unsafe {
+                std::mem::ManuallyDrop::drop(&mut out.pEvents);
+            }
+            match r {
+                Ok(()) => {}
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    unsafe {
+                        if let Ok(t) = enc.mft.GetOutputAvailableType(0, 0) {
+                            let _ = enc.mft.SetOutputType(0, &t, 0);
+                        }
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    fail(format!("encoder output: {e}"));
+                    break;
+                }
+            }
+            let Some(sample) = sample else { continue };
+            let _ = inflight.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v.saturating_sub(1)));
+            let r: windows::core::Result<()> = (|| unsafe {
+                let t = sample.GetSampleTime()?;
+                let key = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
+                let buf = sample.ConvertToContiguousBuffer()?;
+                let mut p = std::ptr::null_mut();
+                let mut n = 0u32;
+                buf.Lock(&mut p, None, Some(&mut n))?;
+                let data = std::slice::from_raw_parts(p, n as usize);
+                let mut m = mux.lock().unwrap();
+                if key && !has_sps(data) && !enc.seq_header.is_empty() {
+                    sps_buf.clear();
+                    sps_buf.extend_from_slice(&enc.seq_header);
+                    sps_buf.extend_from_slice(data);
+                    m.video(t, &sps_buf, true);
+                } else {
+                    m.video(t, data, key);
+                }
+                drop(m);
+                let _ = buf.Unlock();
+                Ok(())
+            })();
+            if let Err(e) = r {
+                fail(format!("encoder sample: {e}"));
+                break;
+            }
+            frames.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    unsafe {
+        let _ = enc.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+        let _ = enc.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        let _ = enc.mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+    }
+    stop.store(true, Ordering::SeqCst);
+}
+
+// ------------------------------------------------------------------------------------------ AAC
+
+struct AacEnc {
+    mft: IMFTransform,
+    out_size: u32,
+}
+
+impl AacEnc {
+    fn new() -> windows::core::Result<Self> {
+        unsafe {
+            let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Audio, guidSubtype: MFAudioFormat_PCM };
+            let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Audio, guidSubtype: MFAudioFormat_AAC };
+            let mut arr: *mut Option<IMFActivate> = std::ptr::null_mut();
+            let mut n = 0u32;
+            MFTEnumEx(MFT_CATEGORY_AUDIO_ENCODER, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER, Some(&input), Some(&output), &mut arr, &mut n)?;
+            if arr.is_null() || n == 0 {
+                return Err(windows::core::Error::from_hresult(MF_E_TOPO_CODEC_NOT_FOUND));
+            }
+            let mut acts = Vec::new();
+            for i in 0..n as usize {
+                if let Some(a) = (*arr.add(i)).take() {
+                    acts.push(a);
+                }
+            }
+            CoTaskMemFree(Some(arr as _));
+            let mft: IMFTransform = acts[0].ActivateObject()?;
+            let o = MFCreateMediaType()?;
+            o.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            o.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
+            o.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            o.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, audio::RATE)?;
+            o.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+            o.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 20_000)?; // 160 kbps
+            o.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 1)?; // ADTS
+            let _ = o.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29);
+            mft.SetOutputType(0, &o, 0)?;
+            let i = MFCreateMediaType()?;
+            i.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            i.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+            i.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            i.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, audio::RATE)?;
+            i.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+            i.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
+            i.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, audio::RATE * 4)?;
+            mft.SetInputType(0, &i, 0)?;
+            let info = mft.GetOutputStreamInfo(0)?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            Ok(Self { mft, out_size: info.cbSize.max(8192) })
+        }
+    }
+
+    /// Encode stereo f32 frames starting at time `t` (100 ns); calls `out` with each ADTS frame.
+    fn push(&mut self, pcm: &[f32], t: i64, out: &mut dyn FnMut(i64, &[u8])) -> windows::core::Result<()> {
+        if pcm.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            let bytes = pcm.len() * 2;
+            let buf = MFCreateMemoryBuffer(bytes as u32)?;
+            let mut p = std::ptr::null_mut();
+            buf.Lock(&mut p, None, None)?;
+            let dst = std::slice::from_raw_parts_mut(p as *mut i16, pcm.len());
+            for (d, s) in dst.iter_mut().zip(pcm) {
+                *d = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+            }
+            buf.Unlock()?;
+            buf.SetCurrentLength(bytes as u32)?;
+            let s = MFCreateSample()?;
+            s.AddBuffer(&buf)?;
+            s.SetSampleTime(t)?;
+            s.SetSampleDuration((pcm.len() / 2) as i64 * 10_000_000 / audio::RATE as i64)?;
+            self.mft.ProcessInput(0, &s, 0)?;
+            loop {
+                let ob = MFCreateMemoryBuffer(self.out_size)?;
+                let os = MFCreateSample()?;
+                os.AddBuffer(&ob)?;
+                let mut db = MFT_OUTPUT_DATA_BUFFER { dwStreamID: 0, pSample: std::mem::ManuallyDrop::new(Some(os.clone())), ..Default::default() };
+                let mut status = 0;
+                let r = self.mft.ProcessOutput(0, std::slice::from_mut(&mut db), &mut status);
+                std::mem::ManuallyDrop::drop(&mut db.pSample);
+                std::mem::ManuallyDrop::drop(&mut db.pEvents);
+                match r {
+                    Ok(()) => {
+                        let ts = os.GetSampleTime().unwrap_or(t);
+                        let cb = os.ConvertToContiguousBuffer()?;
+                        let mut p = std::ptr::null_mut();
+                        let mut n = 0u32;
+                        cb.Lock(&mut p, None, Some(&mut n))?;
+                        out(ts, std::slice::from_raw_parts(p, n as usize));
+                        cb.Unlock()?;
+                    }
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// ------------------------------------------------------------------------------------------ audio
+
+struct Track {
+    q: Arc<Mutex<VecDeque<u8>>>,
+    level: Arc<AtomicU32>,
+    written: u64,
+    last_data: Instant,
+}
+
+impl Track {
+    /// What this track adds now, paced against the wall clock exactly like the old ffmpeg feed: all
+    /// captured audio (latency capped at 150 ms), silence when the source has nothing.
+    fn pull(&mut self, target: i64) -> Vec<f32> {
+        let r = audio::RATE as f64;
+        let mut out: Vec<u8> = Vec::new();
+        {
+            let mut g = self.q.lock().unwrap();
+            let avail = (g.len() / 8) as i64;
+            if avail > 0 {
+                self.last_data = Instant::now();
+                let ahead = self.written as i64 + avail - target;
+                let max_ahead = (0.15 * r) as i64;
+                if ahead > max_ahead {
+                    let n = ((ahead - max_ahead) as usize).min(avail as usize);
+                    g.drain(..n * 8);
+                }
+                let take = (g.len() / 8) * 8;
+                out.extend(g.drain(..take));
+            }
+        }
+        let mut frames = (out.len() / 8) as i64;
+        let need = target - self.written as i64 - frames;
+        if need > 0 && self.last_data.elapsed() > Duration::from_millis(40) {
+            out.resize(out.len() + need as usize * 8, 0);
+            frames += need;
+        }
+        self.written += frames.max(0) as u64;
+        let v: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let peak = v.iter().fold(0f32, |m, x| m.max(x.abs()));
+        let prev = f32::from_bits(self.level.load(Ordering::Relaxed));
+        self.level.store(peak.max(prev * 0.85).to_bits(), Ordering::Relaxed);
+        v
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn audio_loop(mut tracks: Vec<Track>, mix: Option<(usize, usize)>, mux: Arc<Mutex<Mux>>, stop: Arc<AtomicBool>, err: Arc<Mutex<Option<String>>>) {
+    com_init();
+    let n_out = tracks.len() + mix.is_some() as usize;
+    let mut encs = Vec::new();
+    for _ in 0..n_out {
+        match AacEnc::new() {
+            Ok(e) => encs.push(e),
+            Err(e) => {
+                log_line(&format!("AAC encoder: {e}"));
+                *err.lock().unwrap() = Some(format!("audio encoder: {e}"));
+                stop.store(true, Ordering::SeqCst);
+                return;
+            }
+        }
+    }
+    let start = now_100ns();
+    let t0 = Instant::now();
+    for t in &tracks {
+        t.q.lock().unwrap().clear();
+    }
+    // per output track: samples (frames) encoded so far, for its timestamps
+    let mut sent = vec![0u64; n_out];
+    let mut mixq: (VecDeque<f32>, VecDeque<f32>) = Default::default();
+    let r = audio::RATE as f64;
+    while !stop.load(Ordering::Relaxed) {
+        // 20 ms matches AAC's 1024-sample frame cadence (21.3 ms at 48 kHz) and halves thread wakeups & COM churn
+        std::thread::sleep(Duration::from_millis(20));
+        let target = ((t0.elapsed().as_secs_f64() - 0.05).max(0.0) * r) as i64;
+        let blocks: Vec<Vec<f32>> = tracks.iter_mut().map(|t| t.pull(target)).collect();
+        let mut outs: Vec<Vec<f32>> = Vec::with_capacity(n_out);
+        if let Some((a, b)) = mix {
+            mixq.0.extend(&blocks[a]);
+            mixq.1.extend(&blocks[b]);
+            // a source that fell far behind gets silence, so the mix never stalls
+            let lim = (0.3 * r) as usize * 2;
+            while mixq.0.len() > mixq.1.len() + lim {
+                mixq.1.push_back(0.0);
+            }
+            while mixq.1.len() > mixq.0.len() + lim {
+                mixq.0.push_back(0.0);
+            }
+            let n = mixq.0.len().min(mixq.1.len()) & !1;
+            let m: Vec<f32> = mixq.0.drain(..n).zip(mixq.1.drain(..n)).map(|(x, y)| x + y).collect();
+            outs.push(m);
+        }
+        outs.extend(blocks);
+        if outs.iter().all(|b| b.is_empty()) {
+            continue;
+        }
+        let mut m = mux.lock().unwrap();
+        for (i, pcm) in outs.iter().enumerate() {
+            if pcm.is_empty() {
+                continue;
+            }
+            let t = start + (sent[i] as i64 * 10_000_000 / audio::RATE as i64);
+            sent[i] += (pcm.len() / 2) as u64;
+            if let Err(e) = encs[i].push(pcm, t, &mut |ts, adts| m.audio(i, ts, adts)) {
+                log_line(&format!("AAC: {e}"));
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------ start
+
+fn capture_item(hwnd: Option<isize>, monitor: (i32, i32, i32, i32)) -> windows::core::Result<GraphicsCaptureItem> {
+    let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+    unsafe {
+        match hwnd {
+            Some(h) => interop.CreateForWindow(HWND(h as _)),
+            None => {
+                let (x, y, w, hh) = monitor;
+                let pt = windows::Win32::Foundation::POINT { x: x + w / 2, y: y + hh / 2 };
+                let m: HMONITOR = windows::Win32::Graphics::Gdi::MonitorFromPoint(pt, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY);
+                interop.CreateForMonitor(m)
+            }
+        }
+    }
+}
+
+struct Picker {
+    fps: u32,
+    t0: Option<i64>,
+    last: i64,
+    taken: u64,
+}
+
+impl Picker {
+    /// Keep this frame? At most `fps` frames a second, spaced at least 0.6 frame apart; a game drawing
+    /// faster than the setting is thinned evenly, a slower one keeps every frame.
+    fn take(&mut self, t: i64) -> bool {
+        let p = 10_000_000 / self.fps.max(1) as i64;
+        let Some(t0) = self.t0 else {
+            self.t0 = Some(t);
+            self.last = t;
+            self.taken = 1;
+            return true;
+        };
+        if t - self.last < p * 6 / 10 {
+            return false;
+        }
+        let allowed = ((t - t0) / p) as u64 + 2;
+        if self.taken >= allowed {
+            return false;
+        }
+        // after a pause, don't let a backlog of allowance burst frames out
+        if t - self.last > p * 4 {
+            self.t0 = Some(t - (self.taken as i64) * p);
+        }
+        self.last = t;
+        self.taken += 1;
+        true
+    }
+}
+
+/// the picture size last measured from a frame, per capture target (hwnd, 0 = screen): Windows' own size
+/// for a window can lag behind a game's resolution change
+static MEASURED: Mutex<Option<(isize, i32, i32)>> = Mutex::new(None);
+
+/// when the last picture-shape restart happened (seconds of the performance clock)
+static RESHAPE_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+pub fn start(p: Params) -> Result<Session, String> {
+    mf_start();
+    com_init();
+    let stop = Arc::new(AtomicBool::new(false));
+    let err: Arc<Mutex<Option<String>>> = Arc::default();
+    let (mut w, mut h, fps) = (p.w.max(2) & !1, p.h.max(2) & !1, p.fps.max(1));
+    let item = capture_item(p.hwnd, p.monitor).map_err(|e| format!("capture target: {e}"))?;
+    {
+        // the clip takes the size of the real picture (a game at 4:3, or one that switched the screen to a
+        // 4:3 mode, would otherwise get black bars at the sides)
+        let key = p.hwnd.unwrap_or(0);
+        if let Some((fw, fh)) = std::env::var("FC_FORCE_OUT").ok().and_then(|v| v.split_once('x').and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)))) {
+            w = fw & !1;
+            h = fh & !1;
+        }
+        let measured = MEASURED.lock().unwrap().filter(|m| m.0 == key).map(|m| SizeInt32 { Width: m.1, Height: m.2 });
+        if let Some((fw, fh)) = p.fixed {
+            w = fw.max(2) & !1;
+            h = fh.max(2) & !1;
+        } else if let Some(sz) = measured.or_else(|| item.Size().ok()).filter(|_| std::env::var_os("FC_FORCE_OUT").is_none()) {
+            if sz.Width >= 320 && sz.Height >= 200 {
+                let k = (4096.0 / sz.Width.max(sz.Height) as f64).min(1.0);
+                w = (((sz.Width as f64 * k) as u32).max(2)) & !1;
+                h = (((sz.Height as f64 * k) as u32).max(2)) & !1;
+            }
+        }
+    }
+
+    // encoder + GPU: the adapter that shows the target first
+    let (cx, cy) = match p.hwnd {
+        Some(hw) => unsafe {
+            let mut r = windows::Win32::Foundation::RECT::default();
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(HWND(hw as _), &mut r);
+            ((r.left + r.right) / 2, (r.top + r.bottom) / 2)
+        },
+        None => (p.monitor.0 + p.monitor.2 / 2, p.monitor.1 + p.monitor.3 / 2),
+    };
+    let mut chosen = None;
+    let mut why = String::from("no hardware video encoder");
+    'find: for a in adapters_for_point(cx, cy) {
+        let encs = hw_encoders(&a);
+        if encs.is_empty() {
+            continue;
+        }
+        let gpu = match make_gpu(&a) {
+            Ok(g) => Arc::new(g),
+            Err(e) => {
+                why = format!("graphics device: {e}");
+                continue;
+            }
+        };
+        for act in encs {
+            match VideoEnc::new(&act, &gpu, w, h, fps, p.kbps, p.quality) {
+                Ok(e) => {
+                    let name = unsafe {
+                        let mut pw = windows::core::PWSTR::null();
+                        let mut n = 0u32;
+                        if act.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut pw, &mut n).is_ok() && !pw.is_null() {
+                            let s = pw.to_string().unwrap_or_default();
+                            CoTaskMemFree(Some(pw.0 as _));
+                            s
+                        } else {
+                            String::new()
+                        }
+                    };
+                    log_line(&format!("encoder: {name} on adapter luid {:x}, {w}x{h} up to {fps} fps, {} kbps", luid_of(&a), p.kbps));
+                    chosen = Some((gpu, e, vendor_label(&a)));
+                    break 'find;
+                }
+                Err(e) => why = format!("encoder start: {e}"),
+            }
+        }
+    }
+    let Some((gpu, enc, label)) = chosen else {
+        log_line(&why);
+        return Err(why);
+    };
+
+    let conv = Conv::new(gpu.clone(), w, h, fps).map_err(|e| format!("video convert: {e}"))?;
+    let pool = conv.pool.clone();
+
+    // audio tracks: Mix (System + Mic) first when both exist, then each input, like before
+    let mut tracks = Vec::new();
+    let mut names = Vec::new();
+    let mut levels = Vec::new();
+    let mut threads = Vec::new();
+    for (src, name) in &p.audio {
+        let q: Arc<Mutex<VecDeque<u8>>> = Arc::default();
+        let live = Arc::new(AtomicBool::new(false));
+        let level = Arc::new(AtomicU32::new(0));
+        {
+            let (q, stop, live, src) = (q.clone(), stop.clone(), live.clone(), src.clone());
+            if let Ok(t) = std::thread::Builder::new().name("audio-capture".into()).spawn(move || audio::capture_loop(src, q, stop, live)) {
+                threads.push(t);
+            }
+        }
+        levels.push(TrackLevel { name: name.clone(), level: level.clone(), live });
+        tracks.push(Track { q, level, written: 0, last_data: Instant::now() });
+        names.push(name.clone());
+    }
+    let sys_i = p.audio.iter().position(|a| a.1 == "System");
+    let mic_i = p.audio.iter().position(|a| a.1 == "Mic");
+    let mix = match (sys_i, mic_i) {
+        (Some(a), Some(b)) => Some((a, b)),
+        _ => None,
+    };
+    let mut out_names = Vec::new();
+    if mix.is_some() {
+        out_names.push("Mix".to_string());
+    }
+    out_names.extend(names);
+
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let epoch = now_100ns();
+    let mux = Arc::new(Mutex::new(Mux::new(tx, out_names.len(), epoch)));
+    mux.lock().unwrap().tables();
+    mux.lock().unwrap().flush();
+
+    // video: capture -> convert -> encoder thread
+    let (ftx, frx): (SyncSender<Frame>, Receiver<Frame>) = std::sync::mpsc::sync_channel(POOL);
+    let inflight = Arc::new(AtomicU32::new(0));
+    let frames = Arc::new(AtomicU64::new(0));
+    {
+        let (mux, stop, inflight, frames, err) = (mux.clone(), stop.clone(), inflight.clone(), frames.clone(), err.clone());
+        threads.push(std::thread::Builder::new().name("video-encode".into()).spawn(move || encode_loop(enc, pool, frx, mux, stop, inflight, fps, frames, err)).map_err(|e| e.to_string())?);
+    }
+    if !tracks.is_empty() {
+        let (mux, stop, err) = (mux.clone(), stop.clone(), err.clone());
+        threads.push(std::thread::Builder::new().name("audio-encode".into()).spawn(move || audio_loop(tracks, mix, mux, stop, err)).map_err(|e| e.to_string())?);
+    }
+    drop(mux);
+
+    let size = item.Size().map_err(|e| e.to_string())?;
+    let fpool = Direct3D11CaptureFramePool::CreateFreeThreaded(&gpu.winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, size).map_err(|e| format!("frame pool: {e}"))?;
+    let session = fpool.CreateCaptureSession(&item).map_err(|e| format!("capture session: {e}"))?;
+    let _ = session.SetIsCursorCaptureEnabled(p.cursor);
+    let _ = session.SetIsBorderRequired(false);
+    // deliver every frame Windows composes (the default can hold some back)
+    // frames closer together than 0.6 of a clip frame would be thinned out by the picker anyway: let Windows
+    // skip them (fewer wake-ups)
+    // 0.92 of a frame: avoids Windows copying extra swapchain frames from 300+ fps games just to discard them
+    let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: (10_000_000 / fps as i64) * 92 / 100 });
+
+    struct Shared {
+        conv: Conv,
+        size: SizeInt32,
+        picker: Picker,
+        next: usize,
+    }
+    let shared = Arc::new(Mutex::new(Shared { conv, size, picker: Picker { fps, t0: None, last: 0, taken: 0 }, next: 0 }));
+    let ftx = Mutex::new(Some(ftx));
+    struct SendDev(IDirect3DDevice);
+    unsafe impl Send for SendDev {}
+    unsafe impl Sync for SendDev {}
+    let winrt = SendDev(gpu.winrt.clone());
+    let (stop2, err2, inflight2) = (stop.clone(), err.clone(), inflight.clone());
+    let target_key = p.hwnd.unwrap_or(0);
+    let fixed_size = p.fixed.is_some();
+    // troubleshooting: FC_FORCE_OUT=WxH keeps a frame size the picture doesn't fill (tests the bars)
+    let forced = std::env::var("FC_FORCE_OUT").ok().and_then(|v| v.split_once('x').and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))));
+    let handler = TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |pool, _| {
+        let winrt = &winrt; // (whole struct: the device inside isn't Send on its own)
+        let Some(pool) = pool.as_ref() else { return Ok(()) };
+        let frame = match pool.TryGetNextFrame() {
+            Ok(f) => f,
+            Err(_) => return Ok(()),
+        };
+        if stop2.load(Ordering::Relaxed) {
+            ftx.lock().unwrap().take();
+            let _ = frame.Close();
+            return Ok(());
+        }
+        // fast-path drop before locking `shared` when the encoder already has a full queue
+        if inflight2.load(Ordering::Relaxed) as usize >= POOL - 1 {
+            let _ = frame.Close();
+            return Ok(());
+        }
+        let t = frame.SystemRelativeTime().map(|t| t.Duration).unwrap_or_else(|_| now_100ns());
+        let cs = frame.ContentSize().unwrap_or_default();
+        let mut sh = shared.lock().unwrap();
+        // the game's picture changed shape (resolution change, 4:3 <-> 16:9): start over at the new size,
+        // rather than add black bars
+        if cs.Width >= 320 && cs.Height >= 200 {
+            let a_in = cs.Width as f64 / cs.Height as f64;
+            let a_out = w as f64 / h as f64;
+            let now_s = now_100ns() / 10_000_000;
+            // at most one restart every 3 s (a window flipping back and forth must not loop)
+            if forced.is_none() && !fixed_size && (a_in / a_out - 1.0).abs() > 0.02 && now_s - RESHAPE_AT.swap(now_s, Ordering::SeqCst) >= 3 {
+                log_line(&format!("picture changed to {}x{}: restarting at that size", cs.Width, cs.Height));
+                *MEASURED.lock().unwrap() = Some((target_key, cs.Width, cs.Height));
+                *err2.lock().unwrap() = Some("the game's picture changed size".into());
+                stop2.store(true, Ordering::SeqCst);
+                ftx.lock().unwrap().take();
+                let _ = frame.Close();
+                return Ok(());
+            }
+        }
+        // the window changed size: the pool must follow (the picture is scaled into the clip's frame)
+        if cs.Width > 0 && cs.Height > 0 && (cs.Width != sh.size.Width || cs.Height != sh.size.Height) {
+            sh.size = cs;
+            let _ = pool.Recreate(&winrt.0, DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, cs);
+        }
+        if !sh.picker.take(t) {
+            let _ = frame.Close();
+            return Ok(());
+        }
+        // the encoder is behind: skip this frame rather than overwrite one it still reads
+        if inflight2.load(Ordering::SeqCst) as usize >= POOL - 1 {
+            let _ = frame.Close();
+            return Ok(());
+        }
+        let r: windows::core::Result<()> = (|| {
+            let surf = frame.Surface()?;
+            let access: IDirect3DDxgiInterfaceAccess = surf.cast()?;
+            let tex: ID3D11Texture2D = unsafe { access.GetInterface()? };
+            let (iw, ih) = (cs.Width.max(2) as u32, cs.Height.max(2) as u32);
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            unsafe { tex.GetDesc(&mut d) };
+            let slot = sh.next;
+            sh.conv.convert(&tex, iw.min(d.Width), ih.min(d.Height), slot)?;
+            sh.next = (slot + 1) % POOL;
+            Ok(())
+        })();
+        let _ = frame.Close();
+        match r {
+            Ok(()) => {
+                inflight2.fetch_add(1, Ordering::SeqCst);
+                let slot = (sh.next + POOL - 1) % POOL;
+                drop(sh);
+                if let Some(tx) = ftx.lock().unwrap().as_ref() {
+                    if tx.try_send(Frame { slot, t }).is_err() {
+                        inflight2.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+            }
+            Err(e) => {
+                log_line(&format!("convert: {e}"));
+                *err2.lock().unwrap() = Some(format!("video convert: {e}"));
+                stop2.store(true, Ordering::SeqCst);
+            }
+        }
+        Ok(())
+    });
+    fpool.FrameArrived(&handler).map_err(|e| e.to_string())?;
+    session.StartCapture().map_err(|e| format!("start capture: {e}"))?;
+    log_line(&format!("capture started ({})", if p.hwnd.is_some() { "window" } else { "screen" }));
+
+    Ok(Session {
+        reader: Some(TsReader { rx, cur: Vec::new(), pos: 0 }),
+        err,
+        stop: stop.clone(),
+        encoder: label,
+        tracks: out_names,
+        levels,
+        frames,
+        w,
+        h,
+        _keep: Keep { session: Some(session), pool: Some(fpool), threads, stop },
+    })
+}
+
+/// Troubleshooting: `--native-test=SECS,OUT.ts[,HWND]` captures the screen (or a window) for SECS seconds
+/// into OUT.ts with the System audio track, and writes a summary to OUT.ts.txt. Shows nothing on screen.
+pub fn self_test(spec: &str) {
+    let parts: Vec<&str> = spec.split(',').collect();
+    let secs: u64 = parts.first().and_then(|v| v.parse().ok()).unwrap_or(5);
+    let out = parts.get(1).map(|s| s.to_string()).unwrap_or_else(|| "native-test.ts".into());
+    let hwnd: Option<isize> = parts.get(2).and_then(|v| v.parse().ok());
+    let fps: u32 = parts.get(3).and_then(|v| v.parse().ok()).unwrap_or(240);
+    let mons = crate::sys::monitors();
+    let m = mons[0];
+    let (w, h) = match hwnd {
+        Some(hw) => unsafe {
+            let mut r = windows::Win32::Foundation::RECT::default();
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(HWND(hw as _), &mut r);
+            ((r.right - r.left) as u32, (r.bottom - r.top) as u32)
+        },
+        None => (m.w as u32, m.h as u32),
+    };
+    let p = Params {
+        hwnd,
+        monitor: (m.x, m.y, m.w, m.h),
+        w,
+        h,
+        fps,
+        kbps: 40_000,
+        quality: crate::settings::Quality::High,
+        cursor: true,
+        fixed: None,
+        audio: (0..std::env::var("FC_TEST_TRACKS").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize)).map(|i| (audio::Source::System, if i == 0 { "System".to_string() } else { format!("T{i}") })).collect(),
+    };
+    let t0 = Instant::now();
+    let mut report = String::new();
+    match start(p) {
+        Ok(mut s) => {
+            report += &format!("encoder {} tracks {:?} started in {:?}
+", s.encoder, s.tracks, t0.elapsed());
+            let stop = s.stop.clone();
+            let snap: Arc<Mutex<Vec<(String, u64)>>> = Arc::default();
+            let snap2 = snap.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(secs));
+                *snap2.lock().unwrap() = thread_cpu();
+                stop.store(true, Ordering::SeqCst);
+            });
+            let mut data = Vec::new();
+            let c0 = crate::sys::process_cpu_time(None).unwrap_or(0);
+            let t1 = Instant::now();
+            let _ = s.reader.take().unwrap().read_to_end(&mut data);
+            let cpu = (crate::sys::process_cpu_time(None).unwrap_or(0) - c0) as f64 / (t1.elapsed().as_secs_f64() * 1e7) * 100.0;
+            report += &format!("{} bytes, {} video frames in {:?}, cpu {cpu:.1}% of one core
+", data.len(), s.frames.load(Ordering::Relaxed), t0.elapsed());
+            for (n, ms) in snap.lock().unwrap().clone().into_iter().take(12) {
+                report += &format!("  {n}: {ms} ms
+");
+            }
+            let _ = std::fs::write(&out, &data);
+        }
+        Err(e) => report += &format!("start failed: {e}
+"),
+    }
+    let _ = std::fs::write(format!("{out}.txt"), report);
+}
+
+/// Troubleshooting: CPU time per thread of this process (name or id: ms), busiest first.
+pub fn thread_cpu() -> Vec<(String, u64)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+    use windows_sys::Win32::System::Threading::*;
+    let mut v = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        let mut te: THREADENTRY32 = std::mem::zeroed();
+        te.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let pid = std::process::id();
+        let mut ok = Thread32First(snap, &mut te) != 0;
+        while ok {
+            if te.th32OwnerProcessID == pid {
+                let h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, te.th32ThreadID);
+                if !h.is_null() {
+                    let (mut a, mut b, mut k, mut u): (FILETIME, FILETIME, FILETIME, FILETIME) = std::mem::zeroed();
+                    GetThreadTimes(h, &mut a, &mut b, &mut k, &mut u);
+                    let f = |t: FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
+                    let mut name = format!("tid{}", te.th32ThreadID);
+                    let mut p: windows_sys::core::PWSTR = std::ptr::null_mut();
+                    if GetThreadDescription(h, &mut p) >= 0 && !p.is_null() {
+                        let mut n = 0;
+                        while *p.add(n) != 0 {
+                            n += 1;
+                        }
+                        let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+                        if !s.is_empty() {
+                            name = s;
+                        }
+                        windows_sys::Win32::Foundation::LocalFree(p as _);
+                    }
+                    v.push((name, (f(k) + f(u)) / 10_000));
+                    CloseHandle(h);
+                }
+            }
+            ok = Thread32Next(snap, &mut te) != 0;
+        }
+        CloseHandle(snap);
+    }
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v
+}

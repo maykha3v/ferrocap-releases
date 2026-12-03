@@ -12,7 +12,7 @@
 
 ## Download
 
-**[Download Ferrocap.exe](https://github.com/maykha3v/ferrocap-releases/releases/latest/download/Ferrocap.exe)** (Windows 10 / 11, about 9 MB)
+**[Download Ferrocap.exe](https://github.com/maykha3v/ferrocap-releases/releases/latest/download/Ferrocap.exe)** (Windows 10 / 11, about 11 MB)
 
 On first launch Ferrocap downloads its capture engine once (about 88 MB). After that it runs from the tray and updates itself.
 
@@ -31,7 +31,7 @@ Updated once a day by a GitHub Action (`.github/workflows/download-stats.yml`). 
 * **Separate audio tracks**: game, Discord, mic and any app you pick
 * Built-in **player and editor**: trim, cut, crop to 9:16, mute tracks, frame blending
 * **Ferrocap Snip** replaces Win+Shift+S (optional): region / window / full screen, then draw, highlight, add arrows, text, pixelate and crop
-* Lossless screenshots (F9), Discord status, themes, in-app updates
+* Lossless screenshots (F9), Discord status & webhook sharing, 15 themes + custom color-wheel theme builder, in-app updates
 
 ## How it stays out of your game's way
 
@@ -49,17 +49,17 @@ WASAPI: system · mic · per-app (game, Discord…) ─▶ AAC tracks ─┤
 
 ## Source
 
-Rust, all in one file: [`src/main.rs`](src/main.rs). UI is [egui](https://github.com/emilk/egui); capture runs through an FFmpeg sidecar.
+Written in Rust (`src/main.rs`, `src/native.rs`, `src/snipwin.rs`, `src/social.rs`). UI is [egui](https://github.com/emilk/egui); native capture runs on D3D11/Media Foundation with an FFmpeg sidecar for remuxing and editing.
 
 ### Build
 
-Just run the build script. On a fresh PC it first installs whatever is missing (Rust with the GNU toolchain, WinLibs MinGW and FFmpeg, all through winget), then builds:
+Needs Rust (GNU toolchain), WinLibs MinGW and FFmpeg, all from winget:
 
 ```powershell
+winget install Rustlang.Rustup BrechtSanders.WinLibs.POSIX.UCRT Gyan.FFmpeg
+rustup default stable-x86_64-pc-windows-gnu
 .\build.ps1
 ```
-
-Or double-click `build.cmd`.
 
 Output: `dist\Ferrocap.exe` (plus `dist\ffmpeg.exe` for local testing; release builds fetch the engine on first launch).
 

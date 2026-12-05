@@ -1173,6 +1173,91 @@ mod sys {
         if hz >= 55 { hz.clamp(60, 165) } else { 60 }
     }
 
+    /// True when `hwnd` is a visible, non-minimized window covering its monitor in fullscreen mode.
+    pub fn win_is_fullscreen(hwnd: usize) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        unsafe {
+            let h = hwnd as HWND;
+            if IsWindow(h) == 0 || IsWindowVisible(h) == 0 || IsIconic(h) != 0 {
+                return false;
+            }
+            let mut r: RECT = std::mem::zeroed();
+            if GetWindowRect(h, &mut r) == 0 {
+                return false;
+            }
+            let (rw, rh) = (r.right - r.left, r.bottom - r.top);
+            if rw < 320 || rh < 200 {
+                return false;
+            }
+            let cx = (r.left + r.right) / 2;
+            let cy = (r.top + r.bottom) / 2;
+            let mons = monitors();
+            let mon = mons
+                .iter()
+                .find(|m| cx >= m.x && cx < m.x + m.w && cy >= m.y && cy < m.y + m.h)
+                .or_else(|| mons.first());
+            let Some(m) = mon else { return false };
+            // Fullscreen covers the monitor (within a few pixels of border tolerance)
+            let covers = rw >= m.w - 4 && rh >= m.h - 4 && (r.left - m.x).abs() <= 8 && (r.top - m.y).abs() <= 8;
+            if !covers {
+                return false;
+            }
+            let style = GetWindowLongW(h, GWL_STYLE) as u32;
+            // True fullscreen or borderless fullscreen has no titlebar, or covers the entire monitor
+            (style & WS_CAPTION) == 0 || (rw >= m.w && rh >= m.h)
+        }
+    }
+
+    /// Index into `monitors()` of the display that contains `hwnd`'s center.
+    pub fn monitor_index_for_hwnd(hwnd: usize) -> Option<u32> {
+        if hwnd == 0 {
+            return None;
+        }
+        unsafe {
+            let mut r: RECT = std::mem::zeroed();
+            if GetWindowRect(hwnd as HWND, &mut r) == 0 {
+                return None;
+            }
+            let cx = (r.left + r.right) / 2;
+            let cy = (r.top + r.bottom) / 2;
+            let mons = monitors();
+            mons.iter()
+                .position(|m| cx >= m.x && cx < m.x + m.w && cy >= m.y && cy < m.y + m.h)
+                .map(|i| i as u32)
+        }
+    }
+
+    /// Sub-millisecond sleep using a thread-local high-resolution waitable timer (0% CPU spin).
+    pub fn sleep_precise(d: std::time::Duration) {
+        if d.is_zero() {
+            return;
+        }
+        thread_local! {
+            static TIMER: HANDLE = unsafe {
+                // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION (0x2), TIMER_ALL_ACCESS (0x1F0003)
+                CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), 0x0000_0002, 0x001F_0003)
+            };
+        }
+        let ok = TIMER.with(|&h| {
+            if h.is_null() {
+                return false;
+            }
+            let due_100ns = -((d.as_nanos() / 100).max(1) as i64);
+            unsafe {
+                if SetWaitableTimer(h, &due_100ns, 0, None, std::ptr::null(), 0) != 0 {
+                    WaitForSingleObject(h, INFINITE);
+                    return true;
+                }
+            }
+            false
+        });
+        if !ok {
+            std::thread::sleep(d);
+        }
+    }
+
     // ---------------------------------------------------------------- foreground window
 
     pub fn own_pid() -> u32 {
@@ -2369,6 +2454,17 @@ mod procs {
         S.get_or_init(|| Mutex::new(Detected::default()))
     }
 
+    /// OpenGL / exclusive-fullscreen games whose DWM per-window surface goes solid black under
+    /// Windows.Graphics.Capture `CreateForWindow` when fullscreen (e.g. Minecraft F11). While
+    /// fullscreen they cover the entire monitor anyway, so capturing their monitor gives identical
+    /// framing with zero black screen.
+    pub fn needs_monitor_in_fullscreen(exe: &str) -> bool {
+        matches!(
+            exe,
+            "javaw.exe" | "java.exe" | "minecraft.windows.exe" | "minecraft.exe" | "osu!.exe" | "geometrydash.exe"
+        )
+    }
+
     pub fn spawn(on_change: impl Fn() + Send + 'static) {
         std::thread::Builder::new()
             .name("detect".into())
@@ -2384,7 +2480,7 @@ mod procs {
                 if changed {
                     on_change();
                 }
-                std::thread::sleep(Duration::from_secs(2));
+                std::thread::sleep(Duration::from_secs(1));
             })
             .unwrap();
     }
@@ -2503,9 +2599,16 @@ mod procs {
             }
             let known = KNOWN_GAMES.iter().find(|(e, _)| *e == w.exe).map(|(_, n)| n.to_string());
             let extra = extra_games.iter().any(|e| e.eq_ignore_ascii_case(&w.exe));
-            let is_mc_java = w.exe == "javaw.exe" && !w.title.to_lowercase().contains("minecraft");
-            if is_mc_java {
-                continue;
+            if w.exe == "javaw.exe" || w.exe == "java.exe" {
+                let tl = w.title.to_lowercase();
+                let is_mc = tl.contains("minecraft")
+                    || tl.contains("lunar client")
+                    || tl.contains("badlion")
+                    || tl.contains("feather client")
+                    || tl.contains("labymod");
+                if !is_mc && !extra {
+                    continue;
+                }
             }
             let path = exe_path(w.pid);
             let by_path = known.is_none() && !extra && path.as_deref().is_some_and(game_by_path);
@@ -2662,7 +2765,7 @@ mod audio {
     struct Open {
         client: wasapi::AudioClient,
         capture: wasapi::AudioCaptureClient,
-        _event: wasapi::Handle,
+        event: wasapi::Handle,
         device_id: Option<String>,
     }
 
@@ -2703,7 +2806,7 @@ mod audio {
         let event = client.set_get_eventhandle().ok()?;
         let capture = client.get_audiocaptureclient().ok()?;
         client.start_stream().ok()?;
-        Some(Open { client, capture, _event: event, device_id })
+        Some(Open { client, capture, event, device_id })
     }
 
     /// What the source *should* be bound to right now (to notice device switches / app restarts).
@@ -2842,6 +2945,9 @@ mod audio {
                 live.store(dev.is_some(), Ordering::Relaxed);
             }
             if let Some(d) = &dev {
+                // Wait on WASAPI's event handle instead of polling every 5 ms: zero wasted wakeups and
+                // immediate wakeup the instant an audio packet arrives.
+                let _ = d.event.wait_for_event(25);
                 let mut failed = false;
                 loop {
                     match d.capture.get_next_packet_size() {
@@ -2862,6 +2968,8 @@ mod audio {
                     dev = None;
                     live.store(false, Ordering::Relaxed);
                 }
+            } else {
+                std::thread::sleep(Duration::from_millis(50));
             }
             if !local.is_empty() {
                 let mut g = q.lock().unwrap();
@@ -2871,7 +2979,6 @@ mod audio {
                     g.drain(..drop);
                 }
             }
-            std::thread::sleep(Duration::from_millis(5));
         }
         if let Some(d) = dev {
             let _ = d.client.stop_stream();
@@ -2968,7 +3075,25 @@ mod engine {
 
     struct Chunk {
         pts: u64,
-        data: Vec<u8>,
+        data: Arc<Vec<u8>>,
+    }
+
+    /// Zero-copy view of the last `secs` seconds in the ring buffer (only `Arc` clones).
+    struct Snapshot {
+        pat: [u8; TS],
+        pmt: [u8; TS],
+        chunks: Vec<Arc<Vec<u8>>>,
+    }
+
+    impl Snapshot {
+        fn write_to(&self, w: &mut impl Write) -> std::io::Result<()> {
+            w.write_all(&self.pat)?;
+            w.write_all(&self.pmt)?;
+            for c in &self.chunks {
+                w.write_all(c)?;
+            }
+            Ok(())
+        }
     }
 
     #[derive(Default)]
@@ -3156,7 +3281,7 @@ mod engine {
                             r.last_pts = pts;
                         }
                     }
-                    self.chunks.push_back(Chunk { pts, data: Vec::with_capacity(256 * 1024) });
+                    self.chunks.push_back(Chunk { pts, data: Arc::new(Vec::with_capacity(256 * 1024)) });
                     self.last_pts = pts;
                     self.last_chunk_at = Some(Instant::now());
                     // trim: keep the newest chunk that starts at or before (now - max)
@@ -3169,7 +3294,7 @@ mod engine {
                 }
             }
             if let Some(c) = self.chunks.back_mut() {
-                c.data.extend_from_slice(&pk);
+                Arc::make_mut(&mut c.data).extend_from_slice(&pk);
                 self.bytes += TS;
             }
             if let Some(r) = rec {
@@ -3186,8 +3311,8 @@ mod engine {
             }
         }
 
-        /// Copy of the last `secs` seconds as a standalone transport stream.
-        fn snapshot(&self, secs: u32) -> Option<Vec<u8>> {
+        /// Zero-copy snapshot of the last `secs` seconds as a standalone transport stream.
+        fn snapshot(&self, secs: u32) -> Option<Snapshot> {
             let (pat, pmt) = (self.pat?, self.pmt?);
             if self.chunks.is_empty() {
                 return None;
@@ -3199,14 +3324,8 @@ mod engine {
                     start = i;
                 }
             }
-            let total: usize = self.chunks.iter().skip(start).map(|c| c.data.len()).sum();
-            let mut out = Vec::with_capacity(total + 2 * TS);
-            out.extend_from_slice(&pat);
-            out.extend_from_slice(&pmt);
-            for c in self.chunks.iter().skip(start) {
-                out.extend_from_slice(&c.data);
-            }
-            Some(out)
+            let chunks: Vec<Arc<Vec<u8>>> = self.chunks.iter().skip(start).map(|c| Arc::clone(&c.data)).collect();
+            Some(Snapshot { pat, pmt, chunks })
         }
     }
 
@@ -3328,6 +3447,7 @@ mod engine {
 
     pub struct Engine {
         settings: Mutex<Settings>,
+        buffer_secs: AtomicU32,
         ring: Mutex<Ring>,
         state: Mutex<State>,
         info: Mutex<Info>,
@@ -3337,6 +3457,8 @@ mod engine {
         shutting_down: AtomicBool,
         /// hwnd currently being captured in game-window mode (0 = display)
         target: AtomicUsize,
+        /// monitor index when capturing a fullscreen game via monitor fallback (u32::MAX = not in game-monitor mode)
+        target_game_mon: AtomicU32,
         /// window size (w << 32 | h) the current window capture was started with
         target_size: std::sync::atomic::AtomicU64,
         /// (width, height, audio track names, fps) of the session filling `ring`
@@ -3344,7 +3466,7 @@ mod engine {
         /// Earlier capture sessions with a different layout (other size / source / tracks), newest
         /// last. Kept so a clip right after a game switch or resize still covers the whole buffer.
         prev: Mutex<VecDeque<PrevSession>>,
-        /// a game window that window-capture couldn't get frames from: use the screen for it instead
+        /// a game window that window-capture couldn't get frames from (or gave solid black): use its monitor instead
         gfx_failed: Mutex<Option<usize>>,
         gfx_stalls: AtomicU32,
         /// video layout of the last session (w, h, audio inputs, encoder, fps, source)
@@ -3367,8 +3489,10 @@ mod engine {
 
     impl Engine {
         pub fn new(settings: Settings) -> Arc<Self> {
+            let bsecs = settings.buffer_secs;
             let e = Arc::new(Self {
                 settings: Mutex::new(settings),
+                buffer_secs: AtomicU32::new(bsecs),
                 ring: Mutex::new(Ring::default()),
                 state: Mutex::new(State::Starting),
                 info: Mutex::new(Info::default()),
@@ -3377,6 +3501,7 @@ mod engine {
                 child: Mutex::new(None),
                 shutting_down: AtomicBool::new(false),
                 target: AtomicUsize::new(0),
+                target_game_mon: AtomicU32::new(u32::MAX),
                 target_size: std::sync::atomic::AtomicU64::new(0),
                 meta: Mutex::new(None),
                 prev: Mutex::new(VecDeque::new()),
@@ -3404,30 +3529,61 @@ mod engine {
                 .collect();
             let pid = self.child_pid.load(Ordering::Relaxed);
             let since_chunk = ring.last_chunk_at.map(|t| t.elapsed().as_secs_f32().min(1.5)).unwrap_or(0.0);
+            let secs = self.buffer_secs.load(Ordering::Relaxed) as f32;
+            let cur = ring.held_secs().min(secs);
+            let bytes = ring.bytes as u64;
+            drop(ring);
             Stats {
                 since_chunk,
                 state: self.state.lock().unwrap().clone(),
                 info: self.info.lock().unwrap().clone(),
-                held_secs: {
-                    let secs = self.settings.lock().unwrap().buffer_secs as f32;
-                    let cur = ring.held_secs().min(secs);
-                    cur + self.prev_plan(secs - cur, secs).iter().map(|p| p.1).sum::<f32>()
-                },
-                bytes: ring.bytes as u64,
+                held_secs: cur + self.prev_plan(secs - cur, secs).iter().map(|p| p.1).sum::<f32>(),
+                bytes,
                 chunks,
                 ffmpeg_pid: (pid != 0).then_some(pid),
             }
         }
 
         pub fn update_settings(&self, s: &Settings) {
-            let restart = {
+            self.buffer_secs.store(s.buffer_secs, Ordering::Relaxed);
+            let (restart, pref_changed) = {
                 let mut cur = self.settings.lock().unwrap();
                 let r = cur.capture_key() != s.capture_key();
+                let pc = cur.encoder_pref != s.encoder_pref || cur.encoder != s.encoder;
                 *cur = s.clone();
-                r
+                (r, pc)
             };
+            if pref_changed {
+                reset_encoder_fallbacks();
+            }
             if restart {
                 self.restart();
+            }
+        }
+
+        /// Decide whether a detected game should be captured by its window or by its display
+        /// (for OpenGL/fullscreen games like Minecraft F11, or windows that failed/went black).
+        fn resolve_game_target(&self, s: &Settings, game: Option<&procs::Game>) -> (Option<procs::Game>, Option<(u32, String)>) {
+            if s.source != Source::Game {
+                return (None, None);
+            }
+            let Some(g) = game else {
+                return (None, None);
+            };
+            let fs = sys::win_is_fullscreen(g.win.hwnd);
+            let mut failed_g = self.gfx_failed.lock().unwrap();
+            // If window capture previously failed ONLY while fullscreen, allow window capture again once it exits fullscreen
+            if *failed_g == Some(g.win.hwnd) && !fs && procs::needs_monitor_in_fullscreen(&g.win.exe) {
+                *failed_g = None;
+            }
+            let use_mon = *failed_g == Some(g.win.hwnd) || (fs && procs::needs_monitor_in_fullscreen(&g.win.exe));
+            drop(failed_g);
+            if use_mon {
+                let mon_idx = sys::monitor_index_for_hwnd(g.win.hwnd).unwrap_or(s.monitor);
+                let lbl = if fs { format!("{} (fullscreen)", g.name) } else { format!("{} (screen)", g.name) };
+                (None, Some((mon_idx, lbl)))
+            } else {
+                (Some(g.clone()), None)
             }
         }
 
@@ -3437,21 +3593,18 @@ mod engine {
             if s.source != Source::Game && !s.game_only {
                 return;
             }
-            let failed = *self.gfx_failed.lock().unwrap();
-            let (want, want_size) = procs::state()
-                .lock()
-                .unwrap()
-                .game
-                .as_ref()
-                .filter(|g| Some(g.win.hwnd) != failed)
-                .map(|g| (g.win.hwnd, pack_size(g.win.w, g.win.h)))
-                .unwrap_or((0, 0));
+            let game = procs::state().lock().unwrap().game.clone();
+            let (win_target, mon_target) = self.resolve_game_target(&s, game.as_ref());
+            let want = win_target.as_ref().map(|g| g.win.hwnd).unwrap_or(0);
+            let want_size = win_target.as_ref().map(|g| pack_size(g.win.w, g.win.h)).unwrap_or(0);
+            let want_mon = mon_target.as_ref().map(|(m, _)| *m).unwrap_or(u32::MAX);
             let waiting = *self.state.lock().unwrap() == State::WaitingForGame;
             let cur = self.target.load(Ordering::SeqCst);
-            let has_game = want != 0;
+            let cur_mon = self.target_game_mon.load(Ordering::SeqCst);
+            let has_game = game.is_some();
             // game_only: waiting but a game appeared, or recording but the game is gone
             let game_only_flip = s.game_only && waiting == has_game;
-            let target_moved = s.source == Source::Game && want != cur;
+            let target_moved = s.source == Source::Game && (want != cur || want_mon != cur_mon);
             // The window capture's frame size is fixed when it starts. If the game window then changes
             // size (launches small and gets maximized, goes fullscreen, changes resolution) the picture
             // gets squeezed into the old frame, pinned top-left with black bars. Start over at the new
@@ -3504,7 +3657,14 @@ mod engine {
                 }
                 let gen_ = self.generation.load(Ordering::SeqCst);
                 let s = self.settings.lock().unwrap().clone();
-                *self.info.lock().unwrap() = Info::default();
+                // Keep the last known encoder label visible during quick retries so the UI doesn't
+                // flash back and forth between "detecting" and the encoder name.
+                {
+                    let mut inf = self.info.lock().unwrap();
+                    let prev_enc = inf.encoder.clone();
+                    *inf = Info::default();
+                    inf.encoder = prev_enc;
+                }
                 // a deliberate restart (settings / source change) starts a fresh buffer;
                 // a capture loss keeps it and the next session is stitched on
                 if s.paused {
@@ -3525,6 +3685,7 @@ mod engine {
                 let game = procs::state().lock().unwrap().game.clone();
                 if s.game_only && game.is_none() {
                     self.target.store(0, Ordering::SeqCst);
+                    self.target_game_mon.store(u32::MAX, Ordering::SeqCst);
                     self.set_state(State::WaitingForGame);
                     self.wait_gen(gen_, u64::MAX);
                     continue;
@@ -3544,25 +3705,50 @@ mod engine {
                 };
                 // A saved "libx264" from an older version (or a failed probe) is never trusted across launches:
                 // look for a hardware encoder again each time Ferrocap starts.
-                let saved = s.encoder.clone().filter(|e| e != "libx264" || CPU_THIS_SESSION.load(Ordering::SeqCst));
+                let failed_list = FAILED_ENCODERS.lock().unwrap().clone();
+                let saved = s
+                    .encoder
+                    .clone()
+                    .filter(|e| e != "libx264" || CPU_THIS_SESSION.load(Ordering::SeqCst))
+                    .filter(|e| !failed_list.contains(e));
                 let encoder = match (s.encoder_pref.codec(), saved) {
-                    (Some(forced), _) => forced.to_string(),
+                    (Some(forced), _) => {
+                        // If a forced GPU encoder (e.g. h264_amf on RX 6600) failed repeatedly in direct mode,
+                        // fall back to its "+mem" variant (still the same GPU encoder!) instead of looping.
+                        if failed_list.iter().any(|x| x == forced) && matches!(forced, "h264_amf" | "h264_nvenc" | "h264_qsv") {
+                            format!("{forced}+mem")
+                        } else {
+                            forced.to_string()
+                        }
+                    }
                     (None, Some(e)) => e,
                     (None, None) => {
-                        let e = detect_encoder(&ffmpeg, s.monitor);
+                        let e = detect_encoder_skipping(&ffmpeg, s.monitor, &failed_list);
                         self.settings.lock().unwrap().encoder = Some(e.clone());
                         CPU_THIS_SESSION.store(e == "libx264", Ordering::SeqCst);
                         crate::app::on_encoder_detected(&e);
                         e
                     }
                 };
-                let failed = *self.gfx_failed.lock().unwrap();
-                let window = if s.source == Source::Game { game.clone().filter(|g| Some(g.win.hwnd) != failed) } else { None };
+                let (window, mon_override) = self.resolve_game_target(&s, game.as_ref());
                 self.target.store(window.as_ref().map(|g| g.win.hwnd).unwrap_or(0), Ordering::SeqCst);
+                self.target_game_mon.store(mon_override.as_ref().map(|(m, _)| *m).unwrap_or(u32::MAX), Ordering::SeqCst);
                 self.target_size.store(window.as_ref().map(|g| pack_size(g.win.w, g.win.h)).unwrap_or(0), Ordering::SeqCst);
+                let native_before = NATIVE_FAILED.load(Ordering::SeqCst);
                 let started = Instant::now();
-                let err = self.run_once(&ffmpeg, &s, &encoder, window.as_ref(), gen_);
+                let err = self.run_once(&ffmpeg, &s, &encoder, window.as_ref(), mon_override.as_ref(), gen_);
                 if self.generation.load(Ordering::SeqCst) != gen_ || self.shutting_down.load(Ordering::SeqCst) {
+                    failures = 0;
+                    continue;
+                }
+                // Automatic fullscreen black-screen fallback or reshape: restart cleanly right away
+                if matches!(err.as_deref(), Some("black_window_fullscreen") | Some("the game's picture changed size")) {
+                    failures = 0;
+                    self.wait_gen(gen_, 50);
+                    continue;
+                }
+                // Native just tripped its fallback switch -> immediately try FFmpeg without backoff
+                if !native_before && NATIVE_FAILED.load(Ordering::SeqCst) {
                     failures = 0;
                     continue;
                 }
@@ -3570,27 +3756,41 @@ mod engine {
                     failures = 0;
                 }
                 failures += 1;
+                // FFmpeg encoder failed 3 times quickly without running healthily: blacklist it for this
+                // session and step down to the next working encoder (e.g. h264_amf -> h264_amf+mem -> h264_mf -> libx264)
+                // instead of looping forever on a broken encoder!
+                if !native_wanted(&s) && failures >= 3 && encoder != "libx264" {
+                    let mut fl = FAILED_ENCODERS.lock().unwrap();
+                    if !fl.contains(&encoder) {
+                        log::warn!("encoder {encoder} failed repeatedly, switching to fallback");
+                        fl.push(encoder.clone());
+                        drop(fl);
+                        if s.encoder_pref.codec().is_none() {
+                            self.settings.lock().unwrap().encoder = None;
+                        }
+                        failures = 0;
+                        continue;
+                    }
+                }
                 self.set_state(State::Error(err.unwrap_or_else(|| "capture stopped".into())));
                 // capture losses (alt-tab, fullscreen mode switch) are routine: come back fast
-                self.wait_gen(gen_, if failures <= 4 { 120 } else { 400 * failures.min(10) as u64 });
-                if failures == 6 && s.encoder.is_some() && s.encoder_pref.codec().is_none() {
-                    self.settings.lock().unwrap().encoder = None;
-                }
+                self.wait_gen(gen_, if failures <= 4 { 150 } else { 500 * failures.min(10) as u64 });
             }
         }
 
-        fn run_once(&self, ffmpeg: &Path, s: &Settings, encoder: &str, game: Option<&procs::Game>, gen_: u64) -> Option<String> {
+        fn run_once(&self, ffmpeg: &Path, s: &Settings, encoder: &str, game: Option<&procs::Game>, mon_override: Option<&(u32, String)>, gen_: u64) -> Option<String> {
             let mons = sys::monitors();
-            let mon = mons.get(s.monitor as usize).copied().unwrap_or(mons[0]);
+            let mon_idx = mon_override.map(|(m, _)| *m).unwrap_or(s.monitor);
+            let mon = mons.get(mon_idx as usize).copied().unwrap_or(mons[0]);
             // CPU encoding at 120/144 fps eats several cores and still drops frames, and the "+mem" paths
             // copy every frame through system memory: cap both at 60
             let mut s = s.clone();
-            if encoder == "libx264" || encoder.ends_with("+mem") {
+            if !native_wanted(&s) && (encoder == "libx264" || encoder.ends_with("+mem") || encoder == "h264_mf") {
                 s.fps = s.fps.min(60);
             }
             // integrated graphics (Quick Sync) and Windows' fallback encoder fall behind at 144/240 fps:
             // the capture then pads with copies ("More than 10000 frames duplicated") and everything lags
-            if matches!(codec(encoder), "h264_qsv" | "h264_mf") {
+            if !native_wanted(&s) && matches!(codec(encoder), "h264_qsv" | "h264_mf") {
                 s.fps = s.fps.min(120);
             }
             let s = &s;
@@ -3612,7 +3812,11 @@ mod engine {
                 None => (
                     (mon.w.max(2) as u32) & !1,
                     (mon.h.max(2) as u32) & !1,
-                    if mons.len() > 1 { format!("Screen {}", s.monitor + 1) } else { "Whole screen".to_string() },
+                    match mon_override {
+                        Some((_, lbl)) => lbl.clone(),
+                        None if mons.len() > 1 => format!("Screen {}", mon_idx + 1),
+                        None => "Whole screen".to_string(),
+                    },
                     // Sample at the monitor's refresh rate (never below the clip's frame rate) and let ffmpeg keep
                     // the newest frame for each output slot. Asked for exactly the clip's rate, the screen
                     // capture missed its slots and ffmpeg filled them with copies: a "240 fps" clip was ~46%
@@ -3620,7 +3824,7 @@ mod engine {
                     // copies to 3%.)
                     format!(
                         "ddagrab=output_idx={}:framerate={}:draw_mouse={}:dup_frames={}",
-                        s.monitor,
+                        mon_idx,
                         capture_rate(mon.hz, s.fps),
                         s.show_cursor as u8,
                         // FC_NODUP=1 (troubleshooting): only real new screen frames, no fill-in copies
@@ -3655,6 +3859,7 @@ mod engine {
                     fps,
                     kbps,
                     quality: s.quality,
+                    encoder_pref: s.encoder_pref,
                     cursor: s.show_cursor,
                     audio: audio_srcs,
                     // while recording, keep the recording's frame size: a different one would split the
@@ -3918,7 +4123,7 @@ mod engine {
                     self.restart();
                     break;
                 }
-                let max_secs = self.settings.lock().unwrap().buffer_secs;
+                let max_secs = self.buffer_secs.load(Ordering::Relaxed);
                 let mut ring = self.ring.lock().unwrap();
                 let mut rec = self.rec.lock().unwrap();
                 let mut data: &[u8] = &buf[..n];
@@ -4001,7 +4206,27 @@ mod engine {
             if let Some(n) = native_sess.take() {
                 *self.native_stop.lock().unwrap() = None;
                 let e = n.err.lock().unwrap().clone();
+                let produced = n.frames.load(Ordering::Relaxed);
+                let user_restart = self.generation.load(Ordering::SeqCst) != gen_ || self.shutting_down.load(Ordering::SeqCst);
                 drop(n);
+                if e.as_deref() == Some("black_window_fullscreen") {
+                    if let Some(g) = game {
+                        *self.gfx_failed.lock().unwrap() = Some(g.win.hwnd);
+                        self.gfx_stalls.store(0, Ordering::SeqCst);
+                    }
+                    return e;
+                }
+                if produced >= 30 || spawned.elapsed() >= Duration::from_secs(10) {
+                    NATIVE_RUNTIME_FAILS.store(0, Ordering::SeqCst);
+                } else if !user_restart && e.as_deref() != Some("the game's picture changed size") {
+                    // Native encoder/converter failed at runtime (or stalled with 0 frames): after 2
+                    // consecutive failures fall back cleanly to FFmpeg instead of looping forever.
+                    let n_fails = NATIVE_RUNTIME_FAILS.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n_fails >= 2 {
+                        log::warn!("native capture failed {n_fails}x at runtime ({:?}), falling back to ffmpeg", e);
+                        NATIVE_FAILED.store(true, Ordering::SeqCst);
+                    }
+                }
                 return e;
             }
             let lines = err_lines.lock().unwrap().clone();
@@ -4067,7 +4292,9 @@ mod engine {
                 return Saved::Err("Nothing buffered yet".into());
             };
             if std::env::var("FERROCAP_DUMP").is_ok() {
-                let _ = std::fs::write(std::env::temp_dir().join("fc_snapshot.ts"), &data);
+                if let Ok(mut f) = std::fs::File::create(std::env::temp_dir().join("fc_snapshot.ts")) {
+                    let _ = data.write_to(&mut f);
+                }
             }
             let Some(ffmpeg) = sys::ffmpeg_path() else {
                 return Saved::Err("ffmpeg.exe not found".into());
@@ -4105,7 +4332,9 @@ mod engine {
             sys::adopt_child(&child);
             let mut stdin = child.stdin.take().unwrap();
             let writer = std::thread::spawn(move || {
-                let _ = stdin.write_all(&data);
+                let mut w = std::io::BufWriter::with_capacity(512 * 1024, &mut stdin);
+                let _ = data.write_to(&mut w);
+                let _ = w.flush();
             });
             let out = child.wait_with_output();
             let _ = writer.join();
@@ -4169,12 +4398,12 @@ mod engine {
         /// A clip made of several capture sessions (different sizes / sources / track layouts): each
         /// part is scaled to the current size (centered, never stretched) and joined, then encoded on
         /// the GPU. Slower than the lossless copy, so only used when the buffer really spans sessions.
-        fn save_stitched(&self, dir: &Path, name_hint: Option<String>, cur: &[u8], cur_held: f32, plan: &[(usize, f32)]) -> Saved {
+        fn save_stitched(&self, dir: &Path, name_hint: Option<String>, cur: &Snapshot, cur_held: f32, plan: &[(usize, f32)]) -> Saved {
             let Some((w, h, cur_tracks, fps)) = self.meta.lock().unwrap().clone() else {
                 return Saved::Err("Nothing buffered yet".into());
             };
-            // parts oldest first: (ts bytes, audio track count)
-            let mut parts: Vec<(Vec<u8>, usize)> = Vec::new();
+            // parts oldest first: (snapshot, audio track count)
+            let mut parts: Vec<(Snapshot, usize)> = Vec::new();
             let mut total = cur_held;
             {
                 let prev = self.prev.lock().unwrap();
@@ -4185,7 +4414,7 @@ mod engine {
                     }
                 }
             }
-            parts.push((cur.to_vec(), cur_tracks.len()));
+            parts.push((Snapshot { pat: cur.pat, pmt: cur.pmt, chunks: cur.chunks.clone() }, cur_tracks.len()));
             let Some(ffmpeg) = sys::ffmpeg_path() else {
                 return Saved::Err("ffmpeg.exe not found".into());
             };
@@ -4196,7 +4425,14 @@ mod engine {
             let mut files = Vec::new();
             for (i, (d, _)) in parts.iter().enumerate() {
                 let f = tmp.join(format!("ferrocap-part-{}-{i}.ts", std::process::id()));
-                if std::fs::write(&f, d).is_err() {
+                let ok = std::fs::File::create(&f)
+                    .and_then(|file| {
+                        let mut bw = std::io::BufWriter::with_capacity(512 * 1024, file);
+                        d.write_to(&mut bw)?;
+                        bw.flush()
+                    })
+                    .is_ok();
+                if !ok {
                     return Saved::Err("Couldn't write a temporary file".into());
                 }
                 files.push(f);
@@ -4289,16 +4525,26 @@ mod engine {
         }
     }
 
-    /// Set when the native capture couldn't start on this PC: ffmpeg's capture until Ferrocap restarts.
+    /// Set when the native capture couldn't start or failed repeatedly on this PC: ffmpeg's capture until
+    /// Ferrocap restarts (or the user changes encoder preference).
     static NATIVE_FAILED: AtomicBool = AtomicBool::new(false);
+    static NATIVE_RUNTIME_FAILS: AtomicU32 = AtomicU32::new(0);
+    /// FFmpeg encoders that failed repeatedly at runtime during this launch (never re-selected in a loop).
+    static FAILED_ENCODERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    pub fn reset_encoder_fallbacks() {
+        NATIVE_FAILED.store(false, Ordering::SeqCst);
+        NATIVE_RUNTIME_FAILS.store(0, Ordering::SeqCst);
+        FAILED_ENCODERS.lock().unwrap().clear();
+    }
 
     /// Use Ferrocap's own capture (see `native`)? Not when the CPU encoder is forced, when it failed this
-    /// launch, or with FC_LEGACY=1 (troubleshooting: the old ffmpeg capture).
+    /// launch, when no matching hardware MFT exists for the chosen preference, or with FC_LEGACY=1.
     fn native_wanted(s: &Settings) -> bool {
         s.encoder_pref != crate::settings::EncoderPref::Cpu
             && !NATIVE_FAILED.load(Ordering::SeqCst)
             && std::env::var_os("FC_LEGACY").is_none()
-            && crate::native::available().is_some()
+            && crate::native::available_for(s.encoder_pref).is_some()
     }
 
     /// The ffmpeg encoder behind an encoder id. "h264_amf+mem" is AMF fed through system memory
@@ -4313,11 +4559,10 @@ mod engine {
             "h264_qsv" => Some("hwmap=derive_device=qsv,format=qsv"),
             "libx264" => Some("hwdownload,format=bgra"),
             // "+mem": the GPU encoder can't take frames from the capture's D3D11 device (seen with AMF
-            // on some AMD PCs, and on laptops where another GPU drives the screen). Copy each frame to
-            // system memory and let the encoder upload it to its own GPU. AMF and NVENC take BGRA as-is
-            // and convert on the GPU, so this costs a memory copy, not a CPU encode.
-            "h264_amf+mem" | "h264_nvenc+mem" => Some("hwdownload,format=bgra"),
-            "h264_qsv+mem" => Some("hwdownload,format=bgra,format=nv12"),
+            // on AMD RX 6000/7000 PCs, and on laptops where another GPU drives the screen). Download and
+            // convert to NV12 for AMF/QSV/MF so every AMD/Intel/Windows driver accepts it reliably.
+            "h264_nvenc+mem" => Some("hwdownload,format=bgra"),
+            "h264_amf+mem" | "h264_qsv+mem" | "h264_mf" => Some("hwdownload,format=bgra,format=nv12"),
             _ => None,
         }
     }
@@ -4409,6 +4654,7 @@ mod engine {
             "h264_amf" => vec![
                 "-c:v", "h264_amf", "-usage", "transcoding", "-quality", if speed > 0 { "speed" } else if live { "balanced" } else { "quality" },
                 "-rc", "vbr_peak", "-b:v", k, "-maxrate", max, "-bufsize", buf, "-g", gop, "-bf", "0",
+                "-forced_idr", "1", "-async_depth", if live { "4" } else { "8" },
             ],
             "h264_qsv" => vec![
                 "-c:v", "h264_qsv", "-preset", if speed > 0 { "veryfast" } else if live { "faster" } else { "medium" }, "-b:v", k, "-maxrate", max,
@@ -4580,15 +4826,24 @@ mod engine {
     /// Finds the first hardware encoder that can take the captured frames, best first:
     ///  1. the GPU encoders fed straight from the capture (no copies at all),
     ///  2. the same encoders fed through system memory (works when the encoder can't use the capture's
-    ///     GPU device, which is what broke AMF on some AMD PCs),
-    ///  3. x264 on the CPU as a last resort.
-    /// AMD's AMF runtime can be slow or flaky to start right after boot or while a game loads, so AMF
-    /// gets a second try before giving up.
+    ///     GPU device, which is what broke AMF on AMD RX 6600 / multi-GPU PCs),
+    ///  3. Windows Media Foundation hardware encoder,
+    ///  4. x264 on the CPU as a last resort.
+    /// Any encoder listed in `skip` (failed repeatedly at runtime) is skipped so auto-detection never
+    /// loops back onto a broken encoder.
+    #[allow(dead_code)]
     pub fn detect_encoder(ffmpeg: &Path, monitor: u32) -> String {
-        const ORDER: [&str; 7] = ["h264_nvenc", "h264_amf", "h264_qsv", "h264_mf", "h264_amf+mem", "h264_nvenc+mem", "h264_qsv+mem"];
+        detect_encoder_skipping(ffmpeg, monitor, &[])
+    }
+
+    pub fn detect_encoder_skipping(ffmpeg: &Path, monitor: u32, skip: &[String]) -> String {
+        const ORDER: [&str; 7] = ["h264_nvenc", "h264_amf", "h264_qsv", "h264_amf+mem", "h264_nvenc+mem", "h264_qsv+mem", "h264_mf"];
         for attempt in 0..2 {
             let list: &[&str] = if attempt == 0 { &ORDER } else { &["h264_amf", "h264_amf+mem"] };
             for &enc in list {
+                if skip.iter().any(|s| s == enc) {
+                    continue;
+                }
                 match probe_encoder(ffmpeg, monitor, enc) {
                     Ok(()) => {
                         log::warn!("using encoder {enc}"); // (warn so it reaches app.log)
@@ -4597,7 +4852,11 @@ mod engine {
                     Err(e) => log::warn!("encoder {enc} unavailable (try {}): {e}", attempt + 1),
                 }
             }
-            std::thread::sleep(Duration::from_secs(2));
+            if attempt == 0 && !skip.iter().any(|s| s == "h264_amf" || s == "h264_amf+mem") {
+                std::thread::sleep(Duration::from_secs(1));
+            } else {
+                break;
+            }
         }
         "libx264".to_string()
     }
@@ -4609,10 +4868,11 @@ mod engine {
         if let Some(f) = video_filter(enc) {
             cmd.args(["-vf", f]);
         }
-        if codec(enc) == "h264_mf" {
-            cmd.args(["-hw_encoding", "1"]); // a software MFT would just be x264 with extra steps
-        }
-        cmd.args(["-frames:v", "3", "-c:v", codec(enc), "-f", "null", "-"]);
+        // Probe with the real live encoder arguments so any incompatible driver option (e.g. AMF rate
+        // control or surface format on RX 6600) is caught here instead of looping at runtime.
+        let args = encoder_args(enc, "12000k", "18000k", "24000k", "60", true, crate::settings::Quality::Balanced, 60, 0);
+        cmd.args(&args);
+        cmd.args(["-frames:v", "3", "-f", "null", "-"]);
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
         let mut c = cmd.spawn().map_err(|e| e.to_string())?;
         sys::adopt_child(&c);
@@ -9880,23 +10140,19 @@ mod ui {
                 } else {
                     let shown = self.win_visible && !ctx.input(|i| i.viewport().minimized).unwrap_or(false);
                     let busy = crate::snip::has_pending() || self.snip.active() || self.menu.is_some();
-                    let native_us = (1_000_000u64 / sys::primary_hz().max(60) as u64).max(5_800);
-                    let cap = Duration::from_micros(if self.snip.overlay_open() {
-                        4_160 // snip crosshair follows the mouse at up to 240 fps
-                    } else if focused || busy || !shown {
-                        native_us
-                    } else {
-                        33_300
-                    });
-                    let el = self.frame_start.elapsed();
-                    if el < cap {
-                        let rem = cap - el;
-                        // Sleep up to 1.5 ms before deadline, then brief spin for jitter-free pacing
-                        if rem > Duration::from_micros(1_800) {
-                            std::thread::sleep(rem - Duration::from_micros(1_500));
-                        }
-                        while self.frame_start.elapsed() < cap {
-                            std::hint::spin_loop();
+                    if shown || busy {
+                        let native_us = (1_000_000u64 / sys::primary_hz().max(60) as u64).max(5_800);
+                        let cap = Duration::from_micros(if self.snip.overlay_open() {
+                            4_160 // snip crosshair follows the mouse at up to 240 fps
+                        } else if focused || busy {
+                            native_us
+                        } else {
+                            33_300
+                        });
+                        let el = self.frame_start.elapsed();
+                        if el < cap {
+                            // High-resolution Windows waitable timer: silky frame pacing with 0% CPU spin.
+                            sys::sleep_precise(cap - el);
                         }
                     }
                 }
@@ -12948,7 +13204,11 @@ mod ui {
             });
 
             panel(ui, w, Icon::Chip, "Encoder", "Works on NVIDIA, AMD and Intel", |ui, w| {
-                let det_enc = s.encoder.clone().unwrap_or_default();
+                let det_enc = if !stats.info.encoder.is_empty() {
+                    stats.info.encoder.clone()
+                } else {
+                    s.encoder.clone().unwrap_or_default()
+                };
                 row(ui, w, "Video encoder", &format!("Auto picked {}. Force one if your GPU misbehaves.", encoder_label(&det_enc)), false, |ui| {
                     segmented(
                         ui,
@@ -12966,6 +13226,8 @@ mod ui {
                 row(ui, w, "Re-detect", "Run the GPU check again, e.g. after a driver update or new GPU.", true, |ui| {
                     if button(ui, "Re-detect now").clicked() {
                         s.encoder = None;
+                        crate::engine::reset_encoder_fallbacks();
+                        self.core.engine.restart();
                     }
                 });
             });

@@ -13,7 +13,7 @@ function Update-Path {
     # pick up PATH changes made by installers without needing a new terminal
     $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
     $user = [Environment]::GetEnvironmentVariable('Path', 'User')
-    $env:Path = "$env:USERPROFILE\.cargo\bin;$machine;$user"
+    $env:Path = "$env:USERPROFILE\.cargo\bin;$env:LOCALAPPDATA\Microsoft\WindowsApps;$machine;$user"
 }
 
 function Install-Package([string]$id, [string]$what) {

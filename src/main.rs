@@ -370,7 +370,8 @@ fn main() {
     log::set_logger(&FILE_LOG).ok();
     log::set_max_level(log::LevelFilter::Warn);
     sys::set_dpi_aware();
-    if !sys::claim_single_instance() {
+    let is_updated_relaunch = std::env::args().any(|a| a == "--updated");
+    if !sys::claim_single_instance(is_updated_relaunch) {
         return; // the running instance has been asked to show itself
     }
     sys::no_power_throttling();
@@ -434,7 +435,7 @@ fn main() {
         glow_options: eframe::egui_glow::GlowConfiguration { vsync: false, ..Default::default() },
         ..Default::default()
     };
-    let _ = eframe::run_native(
+    if let Err(e) = eframe::run_native(
         "Ferrocap",
         options,
         Box::new(move |cc| {
@@ -442,8 +443,17 @@ fn main() {
             tray::create();
             Ok(Box::new(ui::FerrocapApp::new(cc)))
         }),
-    );
+    ) {
+        log::error!("eframe::run_native failed: {e}");
+        let dir = settings::cache_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.log")) {
+            use std::io::Write;
+            let _ = writeln!(f, "--- {} ---\neframe::run_native failed: {e}\n", sys::timestamp());
+        }
+    }
     app::core().engine.shutdown();
+    sys::release_single_instance();
 }
 
 // ================================================================================================
@@ -1598,36 +1608,96 @@ mod sys {
 
     // ---------------------------------------------------------------- single instance
 
+    const SINGLE_MUTEX: &str = "Local\\FerrocapSingleInstance";
     const SHOW_EVENT: &str = "Local\\FerrocapShowWindow";
+    static INSTANCE_MUTEX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static SHOW_EVENT_HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
     /// Returns false if another instance is already running (and asks it to show itself).
-    pub fn claim_single_instance() -> bool {
+    /// When `wait_for_old` is true (auto-update restart), waits for the exiting instance to finish
+    /// shutting down instead of signaling the dying process and immediately exiting.
+    pub fn claim_single_instance(wait_for_old: bool) -> bool {
+        let name = wide(SINGLE_MUTEX);
+        let ev_name = wide(SHOW_EVENT);
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_millis(if wait_for_old { 12_000 } else { 1_500 });
         unsafe {
-            let name = wide("Local\\FerrocapSingleInstance");
-            let m = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
-            if !m.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
-                let ev = OpenEventW(EVENT_MODIFY_STATE, 0, wide(SHOW_EVENT).as_ptr());
+            loop {
+                let m = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+                if m.is_null() {
+                    return true;
+                }
+                if GetLastError() != ERROR_ALREADY_EXISTS {
+                    // Create the show-window event immediately so a second launch can never hit
+                    // ERROR_ALREADY_EXISTS while SHOW_EVENT doesn't exist yet.
+                    let ev = CreateEventW(std::ptr::null(), 0, 0, ev_name.as_ptr());
+                    INSTANCE_MUTEX.store(m as usize, std::sync::atomic::Ordering::SeqCst);
+                    if !ev.is_null() {
+                        SHOW_EVENT_HANDLE.store(ev as usize, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    return true;
+                }
+                CloseHandle(m);
+                if wait_for_old && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    continue;
+                }
+                let ev = OpenEventW(EVENT_MODIFY_STATE, 0, ev_name.as_ptr());
                 if !ev.is_null() {
+                    // Grant foreground permission to the running instance before signaling it so Windows
+                    // lets it pop right to the front.
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
                     SetEvent(ev);
                     CloseHandle(ev);
+                    return false;
                 }
-                return false;
+                // Mutex exists but SHOW_EVENT isn't open (the other instance is either starting up or
+                // shutting down). Retry briefly before giving up.
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(60));
             }
-            // leak the mutex handle: held for the life of the process
-            true
+        }
+    }
+
+    /// Release the single-instance lock & show event while shutting down so an incoming relaunch or
+    /// auto-update starts immediately instead of signaling a dying process.
+    pub fn release_single_instance() {
+        unsafe {
+            let ev = SHOW_EVENT_HANDLE.swap(0, std::sync::atomic::Ordering::SeqCst) as HANDLE;
+            if !ev.is_null() {
+                CloseHandle(ev);
+            }
+            let m = INSTANCE_MUTEX.swap(0, std::sync::atomic::Ordering::SeqCst) as HANDLE;
+            if !m.is_null() {
+                CloseHandle(m);
+            }
         }
     }
 
     /// Calls `f` whenever a second instance is launched.
     pub fn on_second_instance(f: impl Fn() + Send + 'static) {
         std::thread::spawn(move || unsafe {
-            let ev = CreateEventW(std::ptr::null(), 0, 0, wide(SHOW_EVENT).as_ptr());
+            let mut ev = SHOW_EVENT_HANDLE.load(std::sync::atomic::Ordering::SeqCst) as HANDLE;
             if ev.is_null() {
-                return;
+                ev = CreateEventW(std::ptr::null(), 0, 0, wide(SHOW_EVENT).as_ptr());
+                if ev.is_null() {
+                    return;
+                }
+                SHOW_EVENT_HANDLE.store(ev as usize, std::sync::atomic::Ordering::SeqCst);
             }
             loop {
+                if SHOW_EVENT_HANDLE.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                    break;
+                }
                 if WaitForSingleObject(ev, INFINITE) == WAIT_OBJECT_0 {
+                    if SHOW_EVENT_HANDLE.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                        break;
+                    }
                     f();
+                } else {
+                    break;
                 }
             }
         });
@@ -1736,6 +1806,68 @@ mod sys {
             EnumWindows(Some(cb), &mut vis as *mut bool as LPARAM);
         }
         vis
+    }
+
+    /// Post a harmless WM_NULL to wake the Win32 message loop immediately when hidden in the tray.
+    pub fn wake_main_window() {
+        let h = MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed) as HWND;
+        unsafe {
+            if !h.is_null() && IsWindow(h) != 0 {
+                let _ = PostMessageW(h, WM_NULL, 0, 0);
+            } else {
+                with_own_window("Ferrocap", &mut |hw| {
+                    MAIN_HWND.store(hw as usize, std::sync::atomic::Ordering::Relaxed);
+                    let _ = PostMessageW(hw, WM_NULL, 0, 0);
+                });
+            }
+        }
+    }
+
+    /// True if the main window is minimized, cloaked, or sitting off-screen (e.g. parked at -32000 or
+    /// left on a disconnected monitor).
+    pub fn main_window_offscreen() -> bool {
+        let mut off = false;
+        let mons = monitors();
+        with_own_window("Ferrocap", &mut |h| unsafe {
+            if IsIconic(h) != 0 {
+                off = true;
+                return;
+            }
+            let mut cloaked: u32 = 0;
+            DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, &mut cloaked as *mut _ as *mut _, 4);
+            if cloaked != 0 {
+                off = true;
+                return;
+            }
+            let mut r: RECT = std::mem::zeroed();
+            if GetWindowRect(h, &mut r) == 0 {
+                off = true;
+                return;
+            }
+            let on_any = mons.iter().any(|m| {
+                let ox = (r.right.min(m.x + m.w) - r.left.max(m.x)).max(0);
+                let oy = (r.bottom.min(m.y + m.h) - r.top.max(m.y)).max(0);
+                ox >= 200 && oy >= 120
+            });
+            if !on_any {
+                off = true;
+            }
+        });
+        off
+    }
+
+    /// Ensure Ferrocap's main window is uncloaked, restored, has its taskbar button, and is brought to front.
+    pub fn ensure_main_window_foreground() {
+        with_own_window("Ferrocap", &mut |h| unsafe {
+            cloak(h, false);
+            if IsIconic(h) != 0 {
+                ShowWindow(h, SW_RESTORE);
+            } else if IsWindowVisible(h) == 0 {
+                ShowWindow(h, SW_SHOW);
+            }
+        });
+        taskbar_button("Ferrocap", true);
+        force_foreground("Ferrocap");
     }
 
     /// Turn off Windows' open/close animation for our window titled `title` (its close animation used a
@@ -7936,11 +8068,13 @@ mod app {
         pub fn request_show(&self) {
             self.show_request.store(true, Ordering::SeqCst);
             self.repaint();
+            sys::wake_main_window();
         }
 
         pub fn request_quit(&self) {
             self.quit_request.store(true, Ordering::SeqCst);
             self.repaint();
+            sys::wake_main_window();
         }
 
         pub fn toast(&self, kind: ToastKind, title: impl Into<String>, detail: impl Into<String>, path: Option<PathBuf>) {
@@ -10168,11 +10302,46 @@ mod ui {
     }
 
     impl FerrocapApp {
+        /// Return a guaranteed on-screen logical window position (centered on the primary monitor if
+        /// `candidate` is missing, off-screen like `-32000,-32000`, or on a disconnected display).
+        fn safe_window_pos(ctx: &egui::Context, candidate: Option<Pos2>, size: egui::Vec2) -> Pos2 {
+            let ppp = ctx.pixels_per_point().max(0.5);
+            let sz = if size.x > 400.0 && size.y > 300.0 { size } else { vec2(1360.0, 860.0) };
+            let mons = sys::monitors();
+            if let Some(p) = candidate {
+                if p.x.is_finite() && p.y.is_finite() && p.x > -10000.0 && p.y > -10000.0 {
+                    let (px, py) = ((p.x * ppp) as i32, (p.y * ppp) as i32);
+                    let (pw, ph) = ((sz.x * ppp) as i32, (sz.y * ppp) as i32);
+                    let on_any = mons.iter().any(|m| {
+                        let ox = ((px + pw).min(m.x + m.w) - px.max(m.x)).max(0);
+                        let oy = ((py + ph).min(m.y + m.h) - py.max(m.y)).max(0);
+                        ox >= 200 && oy >= 120
+                    });
+                    if on_any {
+                        return p;
+                    }
+                }
+            }
+            let m = mons[0];
+            let mx = m.x as f32 / ppp;
+            let my = m.y as f32 / ppp;
+            let mw = m.w as f32 / ppp;
+            let mh = m.h as f32 / ppp;
+            pos2(mx + ((mw - sz.x) * 0.5).max(0.0), my + ((mh - sz.y) * 0.5).max(0.0))
+        }
+
         /// Show the main window without a blank (white) first frame: darken its class brush, put it
-        /// off-screen, let it draw three frames, then move it to `target`.
+        /// off-screen, let it draw three frames, then move it to a guaranteed on-screen `target`.
         fn start_reveal(&mut self, ctx: &egui::Context, target: Pos2) {
+            let cur_sz = ctx.input(|i| i.viewport().outer_rect).map(|r| r.size()).unwrap_or(vec2(1360.0, 860.0));
+            let safe = Self::safe_window_pos(ctx, Some(target), cur_sz);
             sys::style_own_window();
-            self.reveal = Some((target, 0));
+            sys::cloak_own_window("Ferrocap", false);
+            sys::taskbar_button("Ferrocap", true);
+            self.hiding_at = None;
+            self.move_back = None;
+            self.hide_frames = 0;
+            self.reveal = Some((safe, 0));
             self.reveal_t0 = Some(Instant::now());
             // drawn off-screen first, then moved into place (not cloaked: Windows sends a cloaked window no
             // redraws, and everything in Ferrocap is drawn through this window)
@@ -10186,31 +10355,24 @@ mod ui {
 
         fn logic_inner(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
             if std::mem::take(&mut self.reveal_on_start) {
-                let r = ctx.input(|i| i.viewport().outer_rect).unwrap_or(Rect::from_min_size(pos2(-32000.0, -32000.0), vec2(1360.0, 860.0)));
-                let target = if r.min.x < -10000.0 || r.min.y < -10000.0 {
-                    let mon = ctx.input(|i| i.viewport().monitor_size).unwrap_or_else(|| {
-                        let m = sys::monitors()[0];
-                        let ppp = ctx.pixels_per_point().max(0.5);
-                        vec2(m.w as f32 / ppp, m.h as f32 / ppp)
-                    });
-                    let sz = if r.width() > 400.0 && r.height() > 300.0 { r.size() } else { vec2(1360.0, 860.0) };
-                    pos2(((mon.x - sz.x) * 0.5).max(0.0), ((mon.y - sz.y) * 0.5).max(0.0))
-                } else {
-                    r.min
-                };
+                let r = ctx.input(|i| i.viewport().outer_rect);
+                let target = Self::safe_window_pos(ctx, r.map(|r| r.min), r.map(|r| r.size()).unwrap_or(vec2(1360.0, 860.0)));
                 self.start_reveal(ctx, target);
             }
             if let Some((target, n)) = self.reveal {
                 // normally three drawn frames; never leave the window stuck off-screen if those don't come
-                let late = self.reveal_t0.is_some_and(|t| t.elapsed() > Duration::from_millis(500));
+                let late = self.reveal_t0.is_some_and(|t| t.elapsed() > Duration::from_millis(350));
                 if n >= 3 || late {
                     self.reveal = None;
                     if let Some(t0) = self.reveal_t0.take() {
                         crate::prof::add("reveal_ms", t0.elapsed().as_secs_f64() * 1000.0);
                     }
                     self.reveal_fade = Some(Instant::now());
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::OuterPosition(target));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    sys::ensure_main_window_foreground();
                 }
                 ctx.request_repaint();
             }
@@ -10303,25 +10465,27 @@ mod ui {
             }
             if self.core.show_request.swap(false, Ordering::SeqCst) {
                 self.hide_frames = 0;
+                self.hiding_at = None;
+                self.move_back = None;
                 let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
-                if let Some(r) = self.parked.take() {
+                let r = ctx.input(|i| i.viewport().outer_rect);
+                let cur_sz = r.map(|r| r.size()).unwrap_or(vec2(1360.0, 860.0));
+                if let Some(pr) = self.parked.take() {
                     self.park_tool = 0;
-                    sys::taskbar_button("Ferrocap", true);
-                    self.start_reveal(ctx, r.min);
-                } else if !self.win_visible || minimized {
+                    let target = Self::safe_window_pos(ctx, Some(pr.min), pr.size());
+                    self.start_reveal(ctx, target);
+                } else if !self.win_visible || minimized || sys::main_window_offscreen() {
                     if self.reveal.is_none() {
-                        let r = ctx.input(|i| i.viewport().outer_rect).unwrap_or(Rect::from_min_size(pos2(100.0, 100.0), vec2(1360.0, 860.0)));
-                        // a window hidden while minimized reports a far-off spot: center it instead
-                        let target = if r.min.x < -10000.0 || r.min.y < -10000.0 {
-                            let mon = ctx.input(|i| i.viewport().monitor_size).unwrap_or(vec2(1920.0, 1080.0));
-                            pos2(((mon.x - r.width()) / 2.0).max(0.0), ((mon.y - r.height()) / 2.0).max(0.0))
-                        } else {
-                            r.min
-                        };
+                        let target = Self::safe_window_pos(ctx, r.map(|r| r.min), cur_sz);
                         self.start_reveal(ctx, target);
+                    } else {
+                        ctx.request_repaint();
                     }
                 } else {
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    sys::ensure_main_window_foreground();
                 }
                 self.core.library_dirty.store(true, Ordering::SeqCst);
             }
@@ -10335,6 +10499,9 @@ mod ui {
                     e.stop();
                 }
                 self.core.engine.shutdown();
+                // Release single-instance lock now so an incoming auto-update or immediate relaunch
+                // can claim it without colliding with this exiting process.
+                sys::release_single_instance();
                 // hide first: destroying a visible window made Windows flash it white
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             }

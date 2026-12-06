@@ -312,6 +312,9 @@ pub fn available_for(pref: crate::settings::EncoderPref) -> Option<String> {
     static R: Mutex<Option<Vec<(u32, String)>>> = Mutex::new(None);
     let mut g = R.lock().unwrap();
     let list = g.get_or_insert_with(|| {
+        if !probe_ok() {
+            return Vec::new();
+        }
         mf_start();
         adapters()
             .into_iter()
@@ -327,6 +330,138 @@ pub fn available_for(pref: crate::settings::EncoderPref) -> Option<String> {
     list.iter()
         .find(|(vid, _)| vendor_matches_pref(*vid, pref))
         .map(|(_, lbl)| lbl.clone())
+}
+
+// ------------------------------------------------------------------------- crash-safe probe
+//
+// Some GPU drivers (seen with AMD) crash the whole process inside their Media Foundation encoder while
+// it's being set up. That can't be caught, it happens at startup, and so Ferrocap closed every time it
+// was opened. So the encoder is first tried in a child process (`Ferrocap.exe --native-probe`): if that
+// crashes, hangs or fails, the native pipeline is off and the ffmpeg capture path is used. The verdict
+// is kept per Ferrocap version and graphics driver, so the probe runs once, not on every launch.
+//
+// A second guard covers everything after the probe: a marker file is written before the capture starts
+// and removed once it has run for a few seconds (or failed cleanly). Still there at the next launch means
+// Ferrocap died starting the capture: the native pipeline stays off for this driver.
+
+const PROBE_FILE: &str = "native-probe.txt";
+const PENDING_FILE: &str = "native-start.pending";
+
+/// The child process: can a hardware H.264 encoder be opened? Exit code 0 yes, 3 no (a driver crash
+/// ends the process with its own code).
+pub fn probe_main() -> i32 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetErrorMode(mode: u32) -> u32;
+    }
+    // SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX: a crash here must not show a Windows error dialog
+    unsafe {
+        SetErrorMode(0x0001 | 0x0002);
+    }
+    std::panic::set_hook(Box::new(|_| {}));
+    if std::env::var_os("FC_PROBE_CRASH").is_some() {
+        // troubleshooting: behave like a driver that crashes the process
+        std::process::abort();
+    }
+    let ok = std::panic::catch_unwind(|| {
+        mf_start();
+        if !mf::loaded() {
+            return false;
+        }
+        for a in adapters() {
+            let encs = hw_encoders(&a);
+            if encs.is_empty() {
+                continue;
+            }
+            let Ok(gpu) = make_gpu(&a) else { continue };
+            for act in encs {
+                if VideoEnc::new(&act, &gpu, 1280, 720, 60, 8_000, crate::settings::Quality::High).is_ok() {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+    .unwrap_or(false);
+    if ok { 0 } else { 3 }
+}
+
+/// What the verdict is kept against: Ferrocap's version and every adapter with its driver version.
+fn probe_key() -> String {
+    let mut k = format!("v{}", env!("CARGO_PKG_VERSION"));
+    for a in adapters() {
+        let d = unsafe { a.GetDesc1() }.unwrap_or_default();
+        let drv = unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0);
+        k += &format!("|{:04x}:{:04x}:{:08x}:{:x}", d.VendorId, d.DeviceId, d.SubSysId, drv);
+    }
+    k
+}
+
+/// Is the native pipeline safe on this PC? Runs the child-process probe the first time (per version and
+/// driver). Called from the capture thread, never the UI thread.
+fn probe_ok() -> bool {
+    if std::env::var_os("FC_NO_PROBE").is_some() {
+        return true;
+    }
+    let dir = crate::settings::cache_dir();
+    let file = dir.join(PROBE_FILE);
+    let key = probe_key();
+    // the last launch died while starting the native capture
+    let pending = dir.join(PENDING_FILE);
+    if pending.exists() {
+        let _ = std::fs::remove_file(&pending);
+        log_line("Ferrocap closed while starting the native capture last time: using the ffmpeg capture path");
+        let _ = std::fs::write(&file, format!("{key}\nfail (closed during capture start)\n"));
+        return false;
+    }
+    if let Ok(txt) = std::fs::read_to_string(&file) {
+        let mut l = txt.lines();
+        if l.next() == Some(key.as_str()) {
+            return l.next().is_some_and(|v| v.starts_with("ok"));
+        }
+    }
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let verdict = {
+        use std::os::windows::process::CommandExt;
+        match std::process::Command::new(exe).arg("--native-probe").creation_flags(crate::sys::CREATE_NO_WINDOW).spawn() {
+            Ok(mut c) => {
+                let t0 = Instant::now();
+                loop {
+                    match c.try_wait() {
+                        Ok(Some(st)) if st.code() == Some(0) => break "ok".to_string(),
+                        Ok(Some(st)) => break format!("fail (probe exit {})", st.code().map(|c| format!("{:#x}", c as u32)).unwrap_or_else(|| "unknown".into())),
+                        Ok(None) if t0.elapsed() > Duration::from_secs(20) => {
+                            let _ = c.kill();
+                            break "fail (probe hung)".to_string();
+                        }
+                        Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                        Err(e) => break format!("fail (probe: {e})"),
+                    }
+                }
+            }
+            // couldn't even start it: don't remember anything, just play safe this launch
+            Err(e) => {
+                log_line(&format!("encoder probe couldn't start: {e}"));
+                return false;
+            }
+        }
+    };
+    log_line(&format!("encoder probe: {verdict}"));
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(&file, format!("{key}\n{verdict}\n"));
+    verdict == "ok"
+}
+
+/// Mark that the native capture is starting (see the probe notes above).
+pub fn start_pending() {
+    let dir = crate::settings::cache_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join(PENDING_FILE), env!("CARGO_PKG_VERSION"));
+}
+
+/// The native capture started and ran, or failed without taking Ferrocap down: clear the mark.
+pub fn start_settled() {
+    let _ = std::fs::remove_file(crate::settings::cache_dir().join(PENDING_FILE));
 }
 
 /// Is the native pipeline usable on this PC (any hardware H.264 encoder exists)? Cached.

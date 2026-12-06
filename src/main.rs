@@ -326,6 +326,10 @@ fn main() {
         snipwin::render_test(&dir);
         return;
     }
+    if std::env::args().any(|a| a == "--native-probe") {
+        // child process: try the GPU encoder where a driver crash can't take Ferrocap down
+        std::process::exit(native::probe_main());
+    }
     if let Some(spec) = std::env::args().find_map(|a| a.strip_prefix("--native-test=").map(String::from)) {
         native::self_test(&spec);
         return;
@@ -420,14 +424,22 @@ fn main() {
         theme::set_theme(s0.theme);
     }
     let (rgba, width, height) = tray::rounded_rgba(64);
+    // The layout needs about 1180 x 760 points. On a smaller screen (a 1366 x 768 laptop, or 1080p at
+    // 150 % scaling) the window ran off the bottom of the screen and couldn't be made smaller, so the
+    // whole UI is scaled down to fit instead (egui zoom), window sizes included.
+    let (work_w, work_h) = sys::work_area_logical().unwrap_or((1920.0, 1040.0));
+    // FC_ZOOM=0.8 (troubleshooting): try the scaled-down UI on a big screen
+    let zoom = std::env::var("FC_ZOOM").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or((work_w / 1200.0).min(work_h / 780.0)).clamp(0.6, 1.0);
+    let min_size = [1180.0 * zoom, 760.0 * zoom];
+    let start_size = [(1360.0 * zoom).min(work_w - 20.0).max(min_size[0]), (860.0 * zoom).min(work_h - 20.0).max(min_size[1])];
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Ferrocap")
             // opaque swapchain: Windows OpenGL transparent viewports flash white on Alt+Tab & restore
             .with_transparent(false)
             .with_app_id("Ferrocap")
-            .with_inner_size([1360.0, 860.0])
-            .with_min_inner_size([1180.0, 760.0])
+            .with_inner_size(start_size)
+            .with_min_inner_size(min_size)
             .with_decorations(false)
             .with_resizable(true)
             // always created hidden and off-screen: darkened and pre-rendered before moving into place
@@ -447,6 +459,9 @@ fn main() {
         options,
         Box::new(move |cc| {
             let _ = core.ctx.set(cc.egui_ctx.clone());
+            if zoom < 1.0 {
+                cc.egui_ctx.set_zoom_factor(zoom);
+            }
             tray::create();
             Ok(Box::new(ui::FerrocapApp::new(cc)))
         }),
@@ -988,6 +1003,20 @@ mod sys {
         let mut c = Command::new(cmd);
         c.creation_flags(CREATE_NO_WINDOW);
         c
+    }
+
+    /// The primary monitor's work area (without the taskbar) in logical pixels (at its DPI scaling).
+    pub fn work_area_logical() -> Option<(f32, f32)> {
+        unsafe {
+            let mut r: RECT = std::mem::zeroed();
+            if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut r as *mut RECT as *mut _, 0) == 0 {
+                return None;
+            }
+            let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForSystem().max(96) as f32;
+            let k = 96.0 / dpi;
+            let (w, h) = ((r.right - r.left) as f32 * k, (r.bottom - r.top) as f32 * k);
+            (w > 200.0 && h > 200.0).then_some((w, h))
+        }
     }
 
     pub fn set_dpi_aware() {
@@ -3949,6 +3978,8 @@ mod engine {
         pub fn shutdown(&self) {
             self.shutting_down.store(true, Ordering::SeqCst);
             self.kill_child();
+            // closing normally right as a capture starts isn't a crash
+            crate::native::start_settled();
         }
 
         fn kill_child(&self) {
@@ -4192,9 +4223,19 @@ mod engine {
                     // recording into another file
                     fixed: self.rec.lock().unwrap().as_ref().and_then(|r| r.size),
                 };
+                // if a driver takes Ferrocap down while this starts, the next launch knows (see native::probe_ok)
+                crate::native::start_pending();
                 match crate::native::start(p) {
-                    Ok(sess) => native_sess = Some(sess),
+                    Ok(sess) => {
+                        native_sess = Some(sess);
+                        // ran for a few seconds without taking Ferrocap down: settled
+                        std::thread::spawn(|| {
+                            std::thread::sleep(Duration::from_secs(6));
+                            crate::native::start_settled();
+                        });
+                    }
                     Err(e) => {
+                        crate::native::start_settled();
                         // this PC / driver can't: ffmpeg's capture for the rest of this launch
                         log::warn!("native capture unavailable, using ffmpeg: {e}");
                         NATIVE_FAILED.store(true, Ordering::SeqCst);

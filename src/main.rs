@@ -238,6 +238,120 @@ pub fn closing_viewports(ctx: &eframe::egui::Context) -> bool {
     VIEWPORT_CLOSING.with(|c| !c.borrow().is_empty()) || VIEWPORT_FRAMES.with(|m| m.borrow().values().any(|e| e.0 >= 1 && e.1 + 1 >= frame))
 }
 
+// ------------------------------------------------------------------------------------ renderer
+//
+// Ferrocap draws with OpenGL (glow). Some graphics drivers crash inside OpenGL: seen on a laptop with two
+// AMD GPUs on mismatched drivers (two different versions of AMD's OpenGL driver ended up loaded), where
+// Ferrocap closed as soon as it was opened. So OpenGL is first tried in a child process
+// (`--gl-probe`: a tiny off-screen window that draws a few frames); if that crashes or hangs, Ferrocap
+// draws with Direct3D 12 (wgpu) instead. The verdict is kept per version and graphics driver.
+// Two more guards: a launch that dies while its window is starting switches the next launch to the
+// other renderer, and a renderer that fails cleanly relaunches Ferrocap with the other one.
+// FC_RENDERER=gl|dx forces one (troubleshooting).
+
+const RENDERER_FILE: &str = "renderer.txt";
+const UI_PENDING_FILE: &str = "ui-start.pending";
+
+fn gl_probe_main() -> i32 {
+    native::quiet_crashes();
+    if std::env::var_os("FC_GL_PROBE_CRASH").is_some() {
+        // troubleshooting: behave like an OpenGL driver that crashes the process
+        std::process::abort();
+    }
+    struct Probe(u32);
+    impl eframe::App for Probe {
+        fn ui(&mut self, ui: &mut eframe::egui::Ui, _: &mut eframe::Frame) {
+            self.0 += 1;
+            ui.label("probe");
+            if self.0 >= 4 {
+                ui.ctx().send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_title("Ferrocap probe")
+            .with_inner_size([64.0, 64.0])
+            .with_position([-32000.0, -32000.0])
+            .with_decorations(false)
+            .with_taskbar(false)
+            .with_active(false),
+        renderer: eframe::Renderer::Glow,
+        glow_options: eframe::egui_glow::GlowConfiguration { vsync: false, ..Default::default() },
+        ..Default::default()
+    };
+    match eframe::run_native("Ferrocap probe", options, Box::new(|_| Ok(Box::new(Probe(0))))) {
+        Ok(()) => 0,
+        Err(_) => 3,
+    }
+}
+
+/// Use Direct3D (wgpu) instead of OpenGL for the UI?
+fn ui_uses_dx() -> bool {
+    match std::env::var("FC_RENDERER").ok().as_deref() {
+        Some("gl") => return false,
+        Some("dx") => return true,
+        _ => {}
+    }
+    let dir = settings::cache_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join(RENDERER_FILE);
+    let key = native::probe_key();
+    let saved = std::fs::read_to_string(&file).ok().and_then(|t| {
+        let mut l = t.lines();
+        (l.next() == Some(key.as_str())).then(|| l.next().unwrap_or("").to_string())
+    });
+    let mut dx = saved.as_deref().is_some_and(|v| v.starts_with("dx"));
+    // the last launch died while its window was starting: try the other renderer
+    if dir.join(UI_PENDING_FILE).exists() {
+        let _ = std::fs::remove_file(dir.join(UI_PENDING_FILE));
+        dx = !dx;
+        let why = if dx { "dx (closed while starting with OpenGL)" } else { "gl (closed while starting with Direct3D)" };
+        let _ = std::fs::write(&file, format!("{key}\n{why}\n"));
+        return dx;
+    }
+    if saved.is_some() {
+        return dx;
+    }
+    // first launch on this version / driver: does OpenGL survive a few frames?
+    let verdict = match std::env::current_exe().and_then(|exe| {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new(exe).arg("--gl-probe").creation_flags(sys::CREATE_NO_WINDOW).spawn()
+    }) {
+        Ok(mut c) => {
+            let t0 = std::time::Instant::now();
+            loop {
+                match c.try_wait() {
+                    Ok(Some(st)) if st.code() == Some(0) => break "gl".to_string(),
+                    Ok(Some(st)) => break format!("dx (OpenGL probe exit {})", st.code().map(|c| format!("{:#x}", c as u32)).unwrap_or_else(|| "unknown".into())),
+                    Ok(None) if t0.elapsed() > std::time::Duration::from_secs(12) => {
+                        let _ = c.kill();
+                        break "dx (OpenGL probe hung)".to_string();
+                    }
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+                    Err(_) => break "gl".to_string(),
+                }
+            }
+        }
+        Err(_) => return false, // couldn't test: OpenGL as before, nothing remembered
+    };
+    log::warn!("UI renderer: {verdict}");
+    let _ = std::fs::write(&file, format!("{key}\n{verdict}\n"));
+    verdict.starts_with("dx")
+}
+
+/// The window came up and drew for a while: it isn't going to crash on start.
+fn ui_start_settled() {
+    let _ = std::fs::remove_file(settings::cache_dir().join(UI_PENDING_FILE));
+}
+
+/// A renderer failed cleanly (no crash): remember the other one, so the next start uses it.
+fn ui_switch_renderer(from_dx: bool) {
+    let why = if from_dx { "gl (Direct3D failed to start)" } else { "dx (OpenGL failed to start)" };
+    let _ = std::fs::write(settings::cache_dir().join(RENDERER_FILE), format!("{}\n{why}\n", native::probe_key()));
+}
+
 fn main() {
     // write panics to %LOCALAPPDATA%\Ferrocap\crash.log (there's no console in a windows-subsystem app)
     std::panic::set_hook(Box::new(|info| {
@@ -325,6 +439,14 @@ fn main() {
     if let Some(dir) = std::env::args().find_map(|a| a.strip_prefix("--snip-overlay-test=").map(String::from)) {
         snipwin::render_test(&dir);
         return;
+    }
+    if let Some(dir) = std::env::args().find_map(|a| a.strip_prefix("--ui-sound-test=").map(std::path::PathBuf::from)) {
+        // troubleshooting: play the interface sounds and save them as WAV files in DIR
+        sys::ui_sound_test(&dir);
+        return;
+    }
+    if std::env::args().any(|a| a == "--gl-probe") {
+        std::process::exit(gl_probe_main());
     }
     if std::env::args().any(|a| a == "--native-probe") {
         // child process: try the GPU encoder where a driver crash can't take Ferrocap down
@@ -423,6 +545,7 @@ fn main() {
         theme::set_custom(s0.custom_theme);
         theme::set_theme(s0.theme);
     }
+    let use_dx = ui_uses_dx();
     let (rgba, width, height) = tray::rounded_rgba(64);
     // The layout needs about 1180 x 760 points. On a smaller screen (a 1366 x 768 laptop, or 1080p at
     // 150 % scaling) the window ran off the bottom of the screen and couldn't be made smaller, so the
@@ -452,8 +575,25 @@ fn main() {
         // (snip overlay, menu) waited for the screen refresh one after another, and the main window parked
         // off-screen during a snip made those waits stall: the snip overlay ran at ~5 fps.
         glow_options: eframe::egui_glow::GlowConfiguration { vsync: false, ..Default::default() },
+        renderer: if use_dx { eframe::Renderer::Wgpu } else { eframe::Renderer::Glow },
+        wgpu_options: {
+            use eframe::egui_wgpu::{WgpuSetup, WgpuSetupCreateNew};
+            let mut setup = WgpuSetupCreateNew::without_display_handle();
+            // Direct3D 12 only: no OpenGL (what's being avoided) and no Vulkan either (just looking for
+            // Vulkan loads the same vendor driver DLLs, e.g. NVIDIA's nvoglv64.dll, on a PC whose drivers
+            // already misbehave)
+            setup.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
+            eframe::WgpuConfiguration {
+                // no vsync wait, like the OpenGL path: Ferrocap paces its own frames
+                surface: eframe::SurfaceConfig { present_mode: eframe::wgpu::PresentMode::AutoNoVsync, desired_maximum_frame_latency: Some(1) },
+                wgpu_setup: WgpuSetup::CreateNew(setup),
+                ..Default::default()
+            }
+        },
         ..Default::default()
     };
+    // if this launch dies while its window is starting, the next one uses the other renderer
+    let _ = std::fs::write(settings::cache_dir().join(UI_PENDING_FILE), if use_dx { "dx" } else { "gl" });
     if let Err(e) = eframe::run_native(
         "Ferrocap",
         options,
@@ -463,27 +603,44 @@ fn main() {
                 cc.egui_ctx.set_zoom_factor(zoom);
             }
             tray::create();
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                ui_start_settled();
+            });
             Ok(Box::new(ui::FerrocapApp::new(cc)))
         }),
     ) {
-        log::error!("eframe::run_native failed: {e}");
+        ui_start_settled();
+        log::error!("eframe::run_native failed ({}): {e}", if use_dx { "Direct3D" } else { "OpenGL" });
         let dir = settings::cache_dir();
         let _ = std::fs::create_dir_all(&dir);
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.log")) {
             use std::io::Write;
-            let _ = writeln!(f, "--- {} ---\neframe::run_native failed: {e}\n", sys::timestamp());
+            let _ = writeln!(f, "--- {} ---\neframe::run_native failed ({}): {e}\n", sys::timestamp(), if use_dx { "Direct3D" } else { "OpenGL" });
         }
-        // almost always the graphics driver: no OpenGL 2+ (Remote Desktop, a VM, "Microsoft Basic
-        // Display Adapter", or a very old driver)
-        sys::error_box(
-            "Ferrocap can't open its window",
-            &format!(
-                "Ferrocap couldn't start its window: {e}\n\nThis usually means the graphics driver is missing or out of date. \
-                 Update the driver from NVIDIA, AMD or Intel (not just Windows Update), then open Ferrocap again.\n\n\
-                 If you're on Remote Desktop or in a virtual machine, run Ferrocap on the PC itself."
-            ),
-        );
+        let relaunched = std::env::var_os("FC_RENDERER_RETRY").is_none() && std::env::var_os("FC_RENDERER").is_none() && {
+            // one renderer can't start here (no OpenGL on Remote Desktop / a VM / a basic display
+            // driver, or no Direct3D 12): start again right away with the other one
+            ui_switch_renderer(use_dx);
+            app::core().engine.shutdown();
+            sys::release_single_instance();
+            std::env::current_exe()
+                .and_then(|exe| std::process::Command::new(exe).args(std::env::args().skip(1)).env("FC_RENDERER_RETRY", "1").spawn())
+                .is_ok()
+        };
+        if !relaunched {
+            sys::error_box(
+                "Ferrocap can't open its window",
+                &format!(
+                    "Ferrocap couldn't start its window: {e}\n\nThis usually means the graphics driver is missing or out of date. \
+                     Update the driver from NVIDIA, AMD or Intel (not just Windows Update), then open Ferrocap again.\n\n\
+                     If you're on Remote Desktop or in a virtual machine, run Ferrocap on the PC itself."
+                ),
+            );
+        }
     }
+    // closed normally (even within the first seconds): not a crash on start
+    ui_start_settled();
     app::core().engine.shutdown();
     sys::release_single_instance();
 }
@@ -743,6 +900,8 @@ mod settings {
         pub auto_update: bool,
         pub start_minimized: bool,
         pub sound: bool,
+        /// soft ticks when switching pages and clicking buttons in Ferrocap's window
+        pub ui_sounds: bool,
         /// small on-screen badge while a clip saves (works while Ferrocap is in the tray)
         pub save_hud: bool,
         /// Discord Rich Presence ("Clipping Roblox")
@@ -821,6 +980,7 @@ mod settings {
                 auto_update: true,
                 start_minimized: true,
                 sound: true,
+                ui_sounds: true,
                 save_hud: true,
                 discord_rpc: true,
                 discord_app_id: String::new(),
@@ -2546,6 +2706,147 @@ mod sys {
         unsafe {
             use windows_sys::Win32::Media::Audio::*;
             PlaySoundW(data.as_ptr() as *const u16, std::ptr::null_mut(), SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+        }
+    }
+
+    /// Interface sounds: a page switch and a button click. Kept very quiet (around -26 dBFS peak) and short.
+    #[derive(Clone, Copy)]
+    pub enum UiSound {
+        Tab,
+        Click,
+    }
+
+    /// 16-bit mono samples at 48 kHz: a soft tick (fast attack, short exponential decay) built from a few
+    /// partials, so it sounds rounded rather than like a raw beep.
+    fn ui_tick(partials: &[(f32, f32)], decay_ms: f32, len_ms: f32, peak: f32) -> Vec<i16> {
+        let rate = 48_000.0;
+        let n = (len_ms / 1000.0 * rate) as usize;
+        let attack = (0.0012 * rate) as usize; // 1.2 ms: no pop at the start
+        let raw: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / rate;
+                let env = (i as f32 / attack as f32).min(1.0) * (-t * 1000.0 / decay_ms).exp();
+                let s: f32 = partials.iter().map(|&(f, g)| g * (t * f * std::f32::consts::TAU).sin()).sum();
+                // fade the last 3 ms to exactly zero
+                let tail = ((n - i) as f32 / (0.003 * rate)).min(1.0);
+                s * env * tail
+            })
+            .collect();
+        let max = raw.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-6);
+        raw.iter().map(|v| (v / max * peak * 32767.0) as i16).collect()
+    }
+
+    /// Play an interface sound without blocking. Uses its own audio output (not PlaySound), so it never
+    /// cuts off the F8 chirp or the screenshot shutter. The device stays open while sounds keep coming and
+    /// closes after a couple of idle seconds (so it follows a change of the default output device).
+    pub fn play_ui(sound: UiSound) {
+        use std::sync::mpsc;
+        static TX: OnceLock<std::sync::Mutex<mpsc::Sender<UiSound>>> = OnceLock::new();
+        let tx = TX.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<UiSound>();
+            std::thread::Builder::new().name("ui-sounds".into()).spawn(move || ui_sound_loop(rx)).ok();
+            std::sync::Mutex::new(tx)
+        });
+        if let Ok(tx) = tx.lock() {
+            let _ = tx.send(sound);
+        }
+    }
+
+    // page switch: a rounded "tk" (a touch lower); click: one shorter, brighter, quieter tick
+    fn ui_tab_samples() -> Vec<i16> {
+        ui_tick(&[(1568.0, 1.0), (2349.0, 0.45), (3136.0, 0.12)], 9.0, 46.0, 0.05)
+    }
+    fn ui_click_samples() -> Vec<i16> {
+        ui_tick(&[(2637.0, 1.0), (3951.0, 0.3)], 5.0, 26.0, 0.035)
+    }
+
+    pub fn ui_sound_test(dir: &Path) {
+        let _ = std::fs::create_dir_all(dir);
+        for (name, s) in [("ui-tab.wav", ui_tab_samples()), ("ui-click.wav", ui_click_samples())] {
+            let mut w = Vec::new();
+            let len = (s.len() * 2) as u32;
+            w.extend_from_slice(b"RIFF");
+            w.extend_from_slice(&(36 + len).to_le_bytes());
+            w.extend_from_slice(b"WAVEfmt ");
+            for v in [16u32.to_le_bytes(), [1, 0, 1, 0], 48_000u32.to_le_bytes(), 96_000u32.to_le_bytes(), [2, 0, 16, 0]] {
+                w.extend_from_slice(&v);
+            }
+            w.extend_from_slice(b"data");
+            w.extend_from_slice(&len.to_le_bytes());
+            for x in s {
+                w.extend_from_slice(&x.to_le_bytes());
+            }
+            let _ = std::fs::write(dir.join(name), w);
+        }
+        for s in [UiSound::Tab, UiSound::Click, UiSound::Click, UiSound::Tab] {
+            play_ui(s);
+            std::thread::sleep(std::time::Duration::from_millis(350));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+
+    fn ui_sound_loop(rx: std::sync::mpsc::Receiver<UiSound>) {
+        use windows_sys::Win32::Media::Audio::*;
+        let tab: &'static [i16] = Box::leak(ui_tab_samples().into_boxed_slice());
+        let click: &'static [i16] = Box::leak(ui_click_samples().into_boxed_slice());
+        let fmt = WAVEFORMATEX { wFormatTag: 1, nChannels: 1, nSamplesPerSec: 48_000, nAvgBytesPerSec: 96_000, nBlockAlign: 2, wBitsPerSample: 16, cbSize: 0 };
+        let mut dev: HWAVEOUT = std::ptr::null_mut();
+        // headers still owned by the device (freed once it reports them done)
+        let mut live: Vec<Box<WAVEHDR>> = Vec::new();
+        loop {
+            let msg = if dev.is_null() {
+                match rx.recv() {
+                    Ok(s) => Some(s),
+                    Err(_) => return, // Ferrocap is exiting
+                }
+            } else {
+                match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                    Ok(s) => Some(s),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            };
+            unsafe {
+                // finished buffers
+                live.retain_mut(|h| {
+                    if h.dwFlags & WHDR_DONE != 0 {
+                        waveOutUnprepareHeader(dev, &mut **h, std::mem::size_of::<WAVEHDR>() as u32);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                let Some(s) = msg else {
+                    if live.is_empty() && !dev.is_null() {
+                        // idle for a while: let the device go
+                        waveOutClose(dev);
+                        dev = std::ptr::null_mut();
+                    }
+                    continue;
+                };
+                if dev.is_null() && waveOutOpen(&mut dev, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) != 0 /* MMSYSERR_NOERROR */ {
+                    dev = std::ptr::null_mut();
+                    continue;
+                }
+                // a burst of clicks: don't stack up more than a few
+                if live.len() >= 4 {
+                    continue;
+                }
+                let data = match s {
+                    UiSound::Tab => tab,
+                    UiSound::Click => click,
+                };
+                let mut h: Box<WAVEHDR> = Box::new(std::mem::zeroed());
+                h.lpData = data.as_ptr() as *mut u8;
+                h.dwBufferLength = (data.len() * 2) as u32;
+                if waveOutPrepareHeader(dev, &mut *h, std::mem::size_of::<WAVEHDR>() as u32) == 0 /* MMSYSERR_NOERROR */ {
+                    if waveOutWrite(dev, &mut *h, std::mem::size_of::<WAVEHDR>() as u32) == 0 /* MMSYSERR_NOERROR */ {
+                        live.push(h);
+                    } else {
+                        waveOutUnprepareHeader(dev, &mut *h, std::mem::size_of::<WAVEHDR>() as u32);
+                    }
+                }
+            }
         }
     }
 
@@ -9982,6 +10283,8 @@ mod ui {
         core: &'static Arc<Core>,
         page: Page,
         page_changed: Instant,
+        /// the page the interface sounds last saw (a change = page-switch tick)
+        sfx_page: Page,
         logo: egui::TextureHandle,
         library: Library,
         /// Library view: None = all, or just clips / screenshots
@@ -10101,12 +10404,14 @@ mod ui {
             let page = match std::env::args().find_map(|a| a.strip_prefix("--page=").map(str::to_owned)).as_deref() {
                 Some("settings") => Page::Settings,
                 Some("library") => Page::Library,
+                Some("social") | Some("profile") => Page::Social,
                 _ => Page::Live,
             };
             let mut me = Self {
                 core: core(),
                 page,
                 page_changed: Instant::now(),
+                sfx_page: page,
                 logo,
                 library: Library::new(),
                 lib_tab: None,
@@ -10523,6 +10828,26 @@ mod ui {
             }
         }
 
+        /// Interface sounds, once per frame after the UI ran: a tick when the page changed, a softer one
+        /// when a click lands on something clickable (everything clickable here shows the hand cursor).
+        /// Only while the window is shown and focused, and with "Interface sounds" on.
+        fn ui_sfx(&mut self, ctx: &egui::Context) {
+            let switched = self.page != self.sfx_page;
+            self.sfx_page = self.page;
+            let released = ctx.input(|i| i.pointer.primary_released());
+            let sound = if switched {
+                sys::UiSound::Tab
+            } else if released && ctx.output(|o| o.cursor_icon == egui::CursorIcon::PointingHand) {
+                sys::UiSound::Click
+            } else {
+                return;
+            };
+            let focused = ctx.input(|i| i.viewport().focused).unwrap_or(false);
+            if self.win_visible && focused && self.parked.is_none() && self.core.settings().ui_sounds {
+                sys::play_ui(sound);
+            }
+        }
+
         fn go(&mut self, page: Page) {
             if self.page != page {
                 // leaving the page closes the video preview
@@ -10616,6 +10941,7 @@ mod ui {
 
         fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
             crate::prof::time("ui", || self.ui_inner(ui, frame));
+            self.ui_sfx(ui.ctx());
         }
     }
 
@@ -10966,6 +11292,11 @@ mod ui {
 
             // keep social session / avatar fresh so the top bar always reflects the signed-in account
             self.social.tick(&ctx);
+            // --page=profile (troubleshooting): your own profile, once signed in
+            if self.page == Page::Social && self.social.view != crate::social::View::Profile && self.social.signed_in().is_some() && std::env::args().any(|a| a == "--page=profile") {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| self.social.open_profile(None));
+            }
 
             ui.scope_builder(UiBuilder::new().max_rect(full), |ui| {
                 if fade_opacity < 1.0 {
@@ -13904,6 +14235,9 @@ mod ui {
                 });
                 row(ui, w, "Sound on F8", "A short chirp the moment you press it, so you know it caught the moment.", false, |ui| {
                     toggle(ui, &mut s.sound);
+                });
+                row(ui, w, "Interface sounds", "Quiet ticks when you switch pages or click buttons in Ferrocap.", false, |ui| {
+                    toggle(ui, &mut s.ui_sounds);
                 });
                 row(ui, w, "Saving badge", "A small badge in the corner while the clip saves. Never takes focus from your game.", true, |ui| {
                     toggle(ui, &mut s.save_hud);

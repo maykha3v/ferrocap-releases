@@ -1,6 +1,6 @@
 [package]
 name = "ferrocap"
-version = "0.5.6"
+version = "0.5.7"
 edition = "2024"
 description = "Ferrocap - clip it after it happens"
 
@@ -9,7 +9,7 @@ ab_glyph = "0.2.32"
 arboard = "3.7.0"
 cpal = "0.18.2"
 dirs = "7.0.0"
-eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow"] }
+eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "wgpu"] }
 egui-winit = { version = "0.37.0", default-features = false, features = ["arboard"] }
 egui_extras = { version = "0.37.0", features = ["image", "file"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }

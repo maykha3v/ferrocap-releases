@@ -349,16 +349,22 @@ const PENDING_FILE: &str = "native-start.pending";
 
 /// The child process: can a hardware H.264 encoder be opened? Exit code 0 yes, 3 no (a driver crash
 /// ends the process with its own code).
-pub fn probe_main() -> i32 {
+/// For probe child processes: a crash or panic ends the process quietly, without a Windows error
+/// dialog or Ferrocap's own error box (the parent reads the exit code).
+pub fn quiet_crashes() {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn SetErrorMode(mode: u32) -> u32;
     }
-    // SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX: a crash here must not show a Windows error dialog
+    // SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX
     unsafe {
         SetErrorMode(0x0001 | 0x0002);
     }
     std::panic::set_hook(Box::new(|_| {}));
+}
+
+pub fn probe_main() -> i32 {
+    quiet_crashes();
     if std::env::var_os("FC_PROBE_CRASH").is_some() {
         // troubleshooting: behave like a driver that crashes the process
         std::process::abort();
@@ -387,7 +393,7 @@ pub fn probe_main() -> i32 {
 }
 
 /// What the verdict is kept against: Ferrocap's version and every adapter with its driver version.
-fn probe_key() -> String {
+pub fn probe_key() -> String {
     let mut k = format!("v{}", env!("CARGO_PKG_VERSION"));
     for a in adapters() {
         let d = unsafe { a.GetDesc1() }.unwrap_or_default();

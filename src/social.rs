@@ -1381,7 +1381,16 @@ impl SocialUi {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 let w = r.width() - 14.0;
                 let banner_h = 190.0;
-                let info_h = if pr.bio.is_empty() { 108.0 } else { 134.0 };
+                // the bio sits in the name column (up to two lines), under the follower counts
+                let nx_off = 172.0;
+                let bio_galley = (!pr.bio.trim().is_empty()).then(|| {
+                    let mut job = egui::text::LayoutJob::simple(pr.bio.trim().to_string(), body(13.5), p.muted, (w - nx_off - 28.0).max(120.0));
+                    job.wrap.max_rows = 2;
+                    job.wrap.break_anywhere = false;
+                    job.wrap.overflow_character = Some('…');
+                    ui.painter().layout_job(job)
+                });
+                let info_h = 112.0 + bio_galley.as_ref().map(|g| g.size().y + 8.0).unwrap_or(0.0);
                 let top_h = banner_h + info_h;
                 let top = Rect::from_min_size(ui.cursor().min, vec2(w, top_h));
                 let pt = ui.painter().clone();
@@ -1399,15 +1408,21 @@ impl SocialUi {
                         let (uw, uh) = ((banner.width() / k) / ts.x, (banner.height() / k) / ts.y);
                         let uv = Rect::from_center_size(pos2(0.5, 0.5), vec2(uw, uh));
                         pt.add(egui::epaint::RectShape::filled(banner, banner_cr, Color32::WHITE).with_texture(t.id(), uv));
-                        // subtle bottom scrim so the floating Playing pill reads crisply over bright banners
+                        // the banner melts into the card instead of ending on a hard edge (and the floating
+                        // Playing pill still reads crisply over bright banners)
                         let mut m = egui::Mesh::default();
-                        let sy = banner.bottom() - 88.0;
+                        let sy = banner.bottom() - 96.0;
+                        let mid = banner.bottom() - 40.0;
                         m.colored_vertex(pos2(banner.left(), sy), Color32::TRANSPARENT);
                         m.colored_vertex(pos2(banner.right(), sy), Color32::TRANSPARENT);
-                        m.colored_vertex(banner.right_bottom(), alpha(Color32::BLACK, 0.65));
-                        m.colored_vertex(banner.left_bottom(), alpha(Color32::BLACK, 0.65));
+                        m.colored_vertex(pos2(banner.right(), mid), alpha(p.panel, 0.45));
+                        m.colored_vertex(pos2(banner.left(), mid), alpha(p.panel, 0.45));
+                        m.colored_vertex(banner.right_bottom(), p.panel);
+                        m.colored_vertex(banner.left_bottom(), p.panel);
                         m.add_triangle(0, 1, 2);
                         m.add_triangle(0, 2, 3);
+                        m.add_triangle(3, 2, 4);
+                        m.add_triangle(3, 4, 5);
                         pt.add(egui::Shape::mesh(m));
                     }
                     None => {
@@ -1483,7 +1498,7 @@ impl SocialUi {
                     }
                 }
 
-                let nx = top.left() + 172.0;
+                let nx = top.left() + nx_off;
 
                 // Refined frosted glass "Playing" status pill (harmonious colors, clean circular game icon)
                 let status = match (&pr.playing, &pr.last_played) {
@@ -1519,16 +1534,20 @@ impl SocialUi {
                     pt.galley(pos2(cx, sr.center().y - g_when.size().y / 2.0), g_when, alpha(Color32::WHITE, 0.64));
                 }
 
-                // name, @handle + admin pill, followers/following, bio
-                pt.text(pos2(nx, banner.bottom() + 26.0), Align2::LEFT_CENTER, &pr.display_name, display(28.0), p.text);
+                // name + Staff pill on one line, @handle, follower counts, bio: one left-aligned column
+                let name_y = banner.bottom() + 30.0;
+                // leave room for the buttons on the right (and the Staff pill)
+                let name_max = (w - nx_off - 230.0 - if pr.admin { 86.0 } else { 0.0 }).max(120.0);
+                let ng = pt.layout_no_wrap(truncate(ui, &pr.display_name, &display(28.0), name_max), display(28.0), p.text);
+                let name_w = ng.size().x;
+                pt.galley(pos2(nx, name_y - ng.size().y / 2.0), ng, p.text);
                 let u_txt = format!("@{}", pr.username);
                 let ug = pt.layout_no_wrap(u_txt, body(13.5), p.muted);
-                let uw = ug.size().x;
-                pt.galley(pos2(nx, banner.bottom() + 54.0 - ug.size().y / 2.0), ug, p.muted);
+                pt.galley(pos2(nx + 1.0, banner.bottom() + 58.0 - ug.size().y / 2.0), ug, p.muted);
                 if pr.admin {
                     let sg = pt.layout_no_wrap("Staff".to_string(), semibold(11.0), mix(p.accent, Color32::WHITE, 0.65));
                     let bw = 22.0 + sg.size().x + 10.0;
-                    let ar = Rect::from_min_size(pos2(nx + uw + 10.0, banner.bottom() + 44.0), vec2(bw, 21.0));
+                    let ar = Rect::from_min_size(pos2(nx + name_w + 12.0, name_y - 10.5), vec2(bw, 21.0));
                     let aresp = ui.interact(ar, ui.scope_id().with("pf-staff-badge"), Sense::hover());
                     let rim = alpha(mix(p.accent, Color32::WHITE, 0.35), 0.34);
                     pt.rect_filled(ar, CornerRadius::same(10), mix(p.panel2, p.accent, 0.14));
@@ -1550,24 +1569,32 @@ impl SocialUi {
                     pt.galley(pos2(ar.left() + 21.0, ar.center().y - sg.size().y * 0.5), sg, Color32::WHITE);
                     aresp.on_hover_text("Official Ferrocap Staff");
                 }
-                let f1 = pt.layout_no_wrap(format!("{} ", pr.followers), semibold(14.0), p.text);
-                let f2 = pt.layout_no_wrap("followers      ".to_string(), body(13.5), p.muted);
-                let f3 = pt.layout_no_wrap(format!("{} ", pr.following), semibold(14.0), p.text);
-                let f4 = pt.layout_no_wrap("following".to_string(), body(13.5), p.muted);
-                let fy = banner.bottom() + 80.0;
-                let mut fx = nx;
-                for (g, col) in [(f1, p.text), (f2, p.muted), (f3, p.text), (f4, p.muted)] {
-                    let gw = g.size().x;
-                    pt.galley(pos2(fx, fy - g.size().y / 2.0), g, col);
-                    fx += gw;
+                // "12 followers · 3 following": numbers bright, words muted, real spacing (not padding spaces)
+                let fy = banner.bottom() + 86.0;
+                let mut fx = nx + 1.0;
+                let counts = [(pr.followers, if pr.followers == 1 { "follower" } else { "followers" }), (pr.following, "following")];
+                for (i, (n, word)) in counts.iter().enumerate() {
+                    if i > 0 {
+                        pt.circle_filled(pos2(fx + 9.0, fy), 1.6, p.dim);
+                        fx += 18.0;
+                    }
+                    let gn = pt.layout_no_wrap(n.to_string(), semibold(14.0), p.text);
+                    let gnw = gn.size().x;
+                    pt.galley(pos2(fx, fy - gn.size().y / 2.0), gn, p.text);
+                    fx += gnw + 5.0;
+                    let gw_ = pt.layout_no_wrap(word.to_string(), body(13.5), p.muted);
+                    let gww = gw_.size().x;
+                    pt.galley(pos2(fx, fy - gw_.size().y / 2.0), gw_, p.muted);
+                    fx += gww;
                 }
-                if !pr.bio.is_empty() {
-                    pt.text(pos2(top.left() + 26.0, banner.bottom() + 114.0), Align2::LEFT_CENTER, truncate(ui, &pr.bio, &body(13.5), w - 52.0), body(13.5), p.muted);
+                if let Some(g) = bio_galley {
+                    pt.galley(pos2(nx + 1.0, banner.bottom() + 104.0), g, p.muted);
                 }
 
                 // right action buttons: Share link + Edit profile / Follow
-                let main_br = Rect::from_min_size(pos2(top.right() - 144.0, banner.bottom() + 18.0), vec2(124.0, 36.0));
-                let share_br = Rect::from_min_size(pos2(main_br.left() - 44.0, banner.bottom() + 18.0), vec2(36.0, 36.0));
+                // centered on the name line
+                let main_br = Rect::from_min_size(pos2(top.right() - 144.0, name_y - 18.0), vec2(124.0, 36.0));
+                let share_br = Rect::from_min_size(pos2(main_br.left() - 44.0, name_y - 18.0), vec2(36.0, 36.0));
                 let sresp = ui.interact(share_br, ui.scope_id().with("pf-share"), Sense::click());
                 pt.rect_filled(share_br, CornerRadius::same(10), if sresp.hovered() { p.panel3 } else { p.panel2 });
                 pt.rect_stroke(share_br, CornerRadius::same(10), Stroke::new(1.0, p.line2), StrokeKind::Inside);

@@ -72,8 +72,140 @@ fn mf_start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| unsafe {
         com_init();
+        if !mf::loaded() {
+            log_line("Media Foundation (mfplat.dll) isn't installed (Windows N edition?): using the ffmpeg capture path");
+            return;
+        }
         let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
     });
+}
+
+// Media Foundation is loaded at run time instead of being linked: Windows "N" / "KN" editions ship
+// without it (until the Media Feature Pack is installed), and a linked mfplat.dll made Windows refuse
+// to start Ferrocap.exe at all ("MFPlat.DLL was not found"). Without it the native pipeline reports
+// itself unavailable and the engine uses the ffmpeg path. These shadow the glob-imported functions
+// of the same name, so the code below is unchanged.
+use mf::{MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFStartup, MFTEnum2, MFTEnumEx};
+
+#[allow(non_snake_case)]
+mod mf {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+    use windows::Win32::Media::MediaFoundation::{IMFActivate, IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, MFT_ENUM_FLAG, MFT_REGISTER_TYPE_INFO};
+    use windows::core::{GUID, HRESULT, Interface, Result};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+    }
+
+    fn module() -> usize {
+        static M: OnceLock<usize> = OnceLock::new();
+        *M.get_or_init(|| {
+            let name: Vec<u16> = "mfplat.dll\0".encode_utf16().collect();
+            // LOAD_LIBRARY_SEARCH_SYSTEM32: never pick up a stray mfplat.dll from the exe's folder
+            unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), 0x800) as usize }
+        })
+    }
+
+    pub fn loaded() -> bool {
+        module() != 0
+    }
+
+    fn missing() -> windows::core::Error {
+        // ERROR_MOD_NOT_FOUND
+        windows::core::Error::new(HRESULT(0x8007_007E_u32 as i32), "Media Foundation isn't installed (Windows N edition: add the Media Feature Pack)")
+    }
+
+    /// `name` must end in a NUL. `F` is the matching `unsafe extern "system" fn` type.
+    unsafe fn sym<F: Copy>(name: &[u8]) -> Result<F> {
+        let m = module();
+        if m == 0 {
+            return Err(missing());
+        }
+        let p = unsafe { GetProcAddress(m as *mut c_void, name.as_ptr()) };
+        if p.is_null() {
+            return Err(missing());
+        }
+        debug_assert_eq!(std::mem::size_of::<F>(), std::mem::size_of::<*mut c_void>());
+        Ok(unsafe { std::mem::transmute_copy(&p) })
+    }
+
+    type Pp = *mut *mut c_void;
+
+    pub unsafe fn MFStartup(version: u32, flags: u32) -> Result<()> {
+        let f: unsafe extern "system" fn(u32, u32) -> HRESULT = unsafe { sym(b"MFStartup\0")? };
+        unsafe { f(version, flags).ok() }
+    }
+
+    pub unsafe fn MFCreateAttributes(out: *mut Option<IMFAttributes>, size: u32) -> Result<()> {
+        let f: unsafe extern "system" fn(Pp, u32) -> HRESULT = unsafe { sym(b"MFCreateAttributes\0")? };
+        unsafe { f(out as Pp, size).ok() }
+    }
+
+    pub unsafe fn MFCreateDXGIDeviceManager(token: *mut u32, out: *mut Option<IMFDXGIDeviceManager>) -> Result<()> {
+        let f: unsafe extern "system" fn(*mut u32, Pp) -> HRESULT = unsafe { sym(b"MFCreateDXGIDeviceManager\0")? };
+        unsafe { f(token, out as Pp).ok() }
+    }
+
+    pub unsafe fn MFCreateDXGISurfaceBuffer<T: Interface>(riid: *const GUID, surface: &T, sub: u32, bottom_up: bool) -> Result<IMFMediaBuffer> {
+        let f: unsafe extern "system" fn(*const GUID, *mut c_void, u32, i32, Pp) -> HRESULT = unsafe { sym(b"MFCreateDXGISurfaceBuffer\0")? };
+        let mut r = std::ptr::null_mut();
+        unsafe {
+            f(riid, surface.as_raw(), sub, bottom_up as i32, &mut r).ok()?;
+            Ok(IMFMediaBuffer::from_raw(r))
+        }
+    }
+
+    pub unsafe fn MFCreateMediaType() -> Result<IMFMediaType> {
+        let f: unsafe extern "system" fn(Pp) -> HRESULT = unsafe { sym(b"MFCreateMediaType\0")? };
+        let mut r = std::ptr::null_mut();
+        unsafe {
+            f(&mut r).ok()?;
+            Ok(IMFMediaType::from_raw(r))
+        }
+    }
+
+    pub unsafe fn MFCreateMemoryBuffer(len: u32) -> Result<IMFMediaBuffer> {
+        let f: unsafe extern "system" fn(u32, Pp) -> HRESULT = unsafe { sym(b"MFCreateMemoryBuffer\0")? };
+        let mut r = std::ptr::null_mut();
+        unsafe {
+            f(len, &mut r).ok()?;
+            Ok(IMFMediaBuffer::from_raw(r))
+        }
+    }
+
+    pub unsafe fn MFCreateSample() -> Result<IMFSample> {
+        let f: unsafe extern "system" fn(Pp) -> HRESULT = unsafe { sym(b"MFCreateSample\0")? };
+        let mut r = std::ptr::null_mut();
+        unsafe {
+            f(&mut r).ok()?;
+            Ok(IMFSample::from_raw(r))
+        }
+    }
+
+    type EnumFn2 = unsafe extern "system" fn(GUID, u32, *const MFT_REGISTER_TYPE_INFO, *const MFT_REGISTER_TYPE_INFO, *mut c_void, *mut Pp, *mut u32) -> HRESULT;
+    type EnumFnEx = unsafe extern "system" fn(GUID, u32, *const MFT_REGISTER_TYPE_INFO, *const MFT_REGISTER_TYPE_INFO, *mut Pp, *mut u32) -> HRESULT;
+
+    pub unsafe fn MFTEnum2(
+        cat: GUID,
+        flags: MFT_ENUM_FLAG,
+        input: Option<*const MFT_REGISTER_TYPE_INFO>,
+        output: Option<*const MFT_REGISTER_TYPE_INFO>,
+        attrs: &IMFAttributes,
+        out: *mut *mut Option<IMFActivate>,
+        n: *mut u32,
+    ) -> Result<()> {
+        // MFTEnum2 needs Windows 10 1703+: a missing export is an error here, not a failed launch
+        let f: EnumFn2 = unsafe { sym(b"MFTEnum2\0")? };
+        unsafe { f(cat, flags.0 as u32, input.unwrap_or(std::ptr::null()), output.unwrap_or(std::ptr::null()), attrs.as_raw(), out as *mut Pp, n).ok() }
+    }
+
+    pub unsafe fn MFTEnumEx(cat: GUID, flags: MFT_ENUM_FLAG, input: Option<*const MFT_REGISTER_TYPE_INFO>, output: Option<*const MFT_REGISTER_TYPE_INFO>, out: *mut *mut Option<IMFActivate>, n: *mut u32) -> Result<()> {
+        let f: EnumFnEx = unsafe { sym(b"MFTEnumEx\0")? };
+        unsafe { f(cat, flags.0 as u32, input.unwrap_or(std::ptr::null()), output.unwrap_or(std::ptr::null()), out as *mut Pp, n).ok() }
+    }
 }
 
 // ------------------------------------------------------------------------------------------ public

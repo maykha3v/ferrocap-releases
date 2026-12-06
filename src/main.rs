@@ -255,6 +255,13 @@ fn main() {
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.log")) {
             let _ = f.write_all(msg.as_bytes());
         }
+        // the main thread going down closes Ferrocap: say so instead of vanishing without a word
+        if std::thread::current().name() == Some("main") {
+            sys::error_box(
+                "Ferrocap",
+                &format!("Ferrocap ran into a problem and has to close.\n\n{info}\n\nDetails were saved to:\n{}", dir.join("crash.log").display()),
+            );
+        }
     }));
     if let Some(spec) = std::env::args().find_map(|a| a.strip_prefix("--snip-render-test=").map(String::from)) {
         snip::render_test(&spec);
@@ -451,6 +458,16 @@ fn main() {
             use std::io::Write;
             let _ = writeln!(f, "--- {} ---\neframe::run_native failed: {e}\n", sys::timestamp());
         }
+        // almost always the graphics driver: no OpenGL 2+ (Remote Desktop, a VM, "Microsoft Basic
+        // Display Adapter", or a very old driver)
+        sys::error_box(
+            "Ferrocap can't open its window",
+            &format!(
+                "Ferrocap couldn't start its window: {e}\n\nThis usually means the graphics driver is missing or out of date. \
+                 Update the driver from NVIDIA, AMD or Intel (not just Windows Update), then open Ferrocap again.\n\n\
+                 If you're on Remote Desktop or in a virtual machine, run Ferrocap on the PC itself."
+            ),
+        );
     }
     app::core().engine.shutdown();
     sys::release_single_instance();
@@ -944,6 +961,21 @@ mod sys {
 
     pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     pub const BELOW_NORMAL: u32 = 0x0000_4000;
+
+    /// End this process right now, skipping DLL shutdown (used when a normal exit is stuck).
+    pub fn terminate_self() {
+        unsafe {
+            TerminateProcess(GetCurrentProcess(), 0);
+        }
+    }
+
+    /// A plain Windows message box. Used when Ferrocap can't start, so a failed launch says why instead
+    /// of doing nothing (there's no console in a windows-subsystem app).
+    pub fn error_box(title: &str, text: &str) {
+        unsafe {
+            MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide(title).as_ptr(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST);
+        }
+    }
     pub const ABOVE_NORMAL: u32 = 0x0000_8000;
 
 
@@ -1132,15 +1164,37 @@ mod sys {
     }
 
     /// Monitors, primary first (matches DXGI output order on single-GPU systems). Cached for 4s.
+    ///
+    /// Once there's a cached list, a stale one is refreshed on a background thread and the old list is
+    /// returned meanwhile: the UI asks for this every frame (frame pacing), and the refresh
+    /// (`EnumDisplaySettingsW` asks the display driver) can take tens of milliseconds, which showed up
+    /// as a hitch in animations and scrolling every 4 seconds.
     pub fn monitors() -> Vec<Monitor> {
+        use std::sync::atomic::{AtomicBool, Ordering};
         static CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<Monitor>)>> = std::sync::Mutex::new(None);
+        static REFRESHING: AtomicBool = AtomicBool::new(false);
         if let Ok(g) = CACHE.lock() {
             if let Some((at, v)) = g.as_ref() {
-                if at.elapsed() < std::time::Duration::from_secs(4) {
-                    return v.clone();
+                if at.elapsed() >= std::time::Duration::from_secs(4) && !REFRESHING.swap(true, Ordering::SeqCst) {
+                    std::thread::spawn(|| {
+                        let v = enum_monitors();
+                        if let Ok(mut g) = CACHE.lock() {
+                            *g = Some((std::time::Instant::now(), v));
+                        }
+                        REFRESHING.store(false, Ordering::SeqCst);
+                    });
                 }
+                return v.clone();
             }
         }
+        let v = enum_monitors();
+        if let Ok(mut g) = CACHE.lock() {
+            *g = Some((std::time::Instant::now(), v.clone()));
+        }
+        v
+    }
+
+    fn enum_monitors() -> Vec<Monitor> {
         unsafe extern "system" fn cb(hm: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
             unsafe {
                 let v = &mut *(data as *mut Vec<Monitor>);
@@ -1170,9 +1224,6 @@ mod sys {
         v.sort_by_key(|m| (!m.primary, m.x, m.y));
         if v.is_empty() {
             v.push(Monitor { x: 0, y: 0, w: 1920, h: 1080, primary: true, hz: 60 });
-        }
-        if let Ok(mut g) = CACHE.lock() {
-            *g = Some((std::time::Instant::now(), v.clone()));
         }
         v
     }
@@ -1240,6 +1291,36 @@ mod sys {
     }
 
     /// Sub-millisecond sleep using a thread-local high-resolution waitable timer (0% CPU spin).
+    /// How long to sleep so the next frame starts just after a screen refresh, waiting at least
+    /// `at_least`. From DWM's composition timing (no blocking wait: `DwmFlush` measured here
+    /// sometimes returned after 0.4 ms and sometimes blocked for three refreshes). None when DWM
+    /// timing isn't available; pace with a plain timer then.
+    pub fn until_next_refresh(at_least: std::time::Duration) -> Option<std::time::Duration> {
+        use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+        unsafe {
+            let mut ti: DWM_TIMING_INFO = std::mem::zeroed();
+            ti.cbSize = std::mem::size_of::<DWM_TIMING_INFO>() as u32;
+            if DwmGetCompositionTimingInfo(std::ptr::null_mut(), &mut ti) < 0 {
+                return None;
+            }
+            let (mut now, mut freq) = (0i64, 0i64);
+            QueryPerformanceCounter(&mut now).ok()?;
+            QueryPerformanceFrequency(&mut freq).ok()?;
+            let (period, vblank) = (ti.qpcRefreshPeriod as i128, ti.qpcVBlank as i128);
+            let f = freq as i128;
+            // sanity: a refresh between 20 and 500 Hz
+            if f <= 0 || period < f / 500 || period > f / 20 {
+                return None;
+            }
+            let earliest = now as i128 + at_least.as_nanos() as i128 * f / 1_000_000_000;
+            let n = (earliest - vblank + period - 1).div_euclid(period);
+            // 0.3 ms after the refresh: safely past it even with timer jitter
+            let wake = vblank + n * period + f * 3 / 10_000;
+            let wait = (wake - now as i128).max(0);
+            Some(std::time::Duration::from_nanos((wait * 1_000_000_000 / f) as u64))
+        }
+    }
+
     pub fn sleep_precise(d: std::time::Duration) {
         if d.is_zero() {
             return;
@@ -1649,16 +1730,129 @@ mod sys {
                     let _ = AllowSetForegroundWindow(ASFW_ANY);
                     SetEvent(ev);
                     CloseHandle(ev);
+                    if !wait_for_old && other_instance_stuck() && offer_to_end_stuck_instance() {
+                        return claim_single_instance(true);
+                    }
                     return false;
                 }
                 // Mutex exists but SHOW_EVENT isn't open (the other instance is either starting up or
                 // shutting down). Retry briefly before giving up.
                 if std::time::Instant::now() >= deadline {
+                    if !wait_for_old && other_instance_stuck() && offer_to_end_stuck_instance() {
+                        return claim_single_instance(true);
+                    }
                     return false;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(60));
             }
         }
+    }
+
+    /// Ferrocap.exe processes other than this one (the running instance and its key-hook helper).
+    fn other_instance_pids() -> Vec<u32> {
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+        let me = own_pid();
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+            .unwrap_or_else(|| "ferrocap.exe".into());
+        let mut v = Vec::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE {
+                return v;
+            }
+            let mut e: PROCESSENTRY32W = std::mem::zeroed();
+            e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            if Process32FirstW(snap, &mut e) != 0 {
+                loop {
+                    let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+                    let name = String::from_utf16_lossy(&e.szExeFile[..n]).to_lowercase();
+                    if e.th32ProcessID != me && (name == exe || name == "ferrocap.exe") {
+                        v.push(e.th32ProcessID);
+                    }
+                    if Process32NextW(snap, &mut e) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+        }
+        v
+    }
+
+    /// (a visible, responding "Ferrocap" window exists, a "Ferrocap" window is hung) among `pids`
+    fn instance_windows(pids: &[u32]) -> (bool, bool) {
+        struct C<'a> {
+            pids: &'a [u32],
+            shown: bool,
+            hung: bool,
+        }
+        unsafe extern "system" fn cb(h: HWND, data: LPARAM) -> BOOL {
+            unsafe {
+                let c = &mut *(data as *mut C);
+                let mut pid = 0;
+                GetWindowThreadProcessId(h, &mut pid);
+                if c.pids.contains(&pid) {
+                    let mut buf = [0u16; 32];
+                    let n = GetWindowTextW(h, buf.as_mut_ptr(), 32);
+                    if String::from_utf16_lossy(&buf[..n.max(0) as usize]) == "Ferrocap" {
+                        if IsHungAppWindow(h) != 0 {
+                            c.hung = true;
+                        } else if IsWindowVisible(h) != 0 {
+                            c.shown = true;
+                        }
+                    }
+                }
+                1
+            }
+        }
+        let mut c = C { pids, shown: false, hung: false };
+        unsafe {
+            EnumWindows(Some(cb), &mut c as *mut C as LPARAM);
+        }
+        (c.shown, c.hung)
+    }
+
+    /// The running instance was asked to show itself: did it? A frozen or half-closed instance kept the
+    /// single-instance lock, so every new launch quietly pinged it and exited, and Ferrocap "wouldn't open"
+    /// until it was ended in Task Manager.
+    fn other_instance_stuck() -> bool {
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_secs(5) {
+            let pids = other_instance_pids();
+            if pids.is_empty() {
+                return false; // it just exited; the next launch will start normally
+            }
+            if instance_windows(&pids).0 {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        !other_instance_pids().is_empty()
+    }
+
+    /// Ask whether to end the stuck instance; ends it on Yes. True if it was ended.
+    fn offer_to_end_stuck_instance() -> bool {
+        let text = "Ferrocap is already running, but it isn't responding.\n\nClose it and start Ferrocap again?";
+        let r = unsafe { MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide("Ferrocap").as_ptr(), MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST) };
+        if r != IDYES {
+            return false;
+        }
+        let mut ended = false;
+        for pid in other_instance_pids() {
+            unsafe {
+                let h = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
+                if !h.is_null() {
+                    if TerminateProcess(h, 1) != 0 {
+                        ended = true;
+                        WaitForSingleObject(h, 3000);
+                    }
+                    CloseHandle(h);
+                }
+            }
+        }
+        ended
     }
 
     /// Release the single-instance lock & show event while shutting down so an incoming relaunch or
@@ -6015,7 +6209,16 @@ mod library {
         meta: Arc<Mutex<HashMap<String, Meta>>>,
         queued: HashSet<String>,
         tx: mpsc::Sender<Item>,
+        /// a background rescan's result: (its generation, clips, shots, categories)
+        pending: Arc<Mutex<Option<(u64, Scan)>>>,
+        /// bumped by every rescan, so an older background result never replaces a newer one
+        scan_gen: u64,
+        scanned: bool,
+        /// removed while a background rescan was running: keep them out of its result
+        removed: HashSet<PathBuf>,
     }
+
+    type Scan = (Vec<Item>, Vec<Item>, Vec<String>);
 
     impl Library {
         pub fn new() -> Self {
@@ -6032,30 +6235,68 @@ mod library {
                     }
                 })
                 .unwrap();
-            Self { clips: vec![], shots: vec![], categories: vec![], meta, queued: HashSet::new(), tx }
+            Self {
+                clips: vec![],
+                shots: vec![],
+                categories: vec![],
+                meta,
+                queued: HashSet::new(),
+                tx,
+                pending: Arc::default(),
+                scan_gen: 0,
+                scanned: false,
+                removed: HashSet::new(),
+            }
         }
 
+        /// Rescan now, on this thread (after the user changed something and expects to see it at once).
         pub fn rescan(&mut self, clips_dir: &Path, shots_dir: &Path) {
-            let mut clips = scan(clips_dir, Kind::Clip, &["mp4", "mkv", "mov"], None);
-            let mut shots = scan(shots_dir, Kind::Shot, &["png", "jpg", "jpeg"], None);
-            let mut cats: Vec<String> = Vec::new();
-            for (dir, kind, exts, out) in [
-                (clips_dir, Kind::Clip, &["mp4", "mkv", "mov"][..], &mut clips),
-                (shots_dir, Kind::Shot, &["png", "jpg", "jpeg"][..], &mut shots),
-            ] {
-                for c in subfolders(dir) {
-                    out.extend(scan(&dir.join(&c), kind, exts, Some(c.clone())));
-                    if !cats.iter().any(|x| x.eq_ignore_ascii_case(&c)) {
-                        cats.push(c);
-                    }
-                }
-                out.sort_by(|a, b| b.modified.cmp(&a.modified));
-                out.truncate(600);
+            self.scan_gen += 1;
+            self.removed.clear();
+            self.apply(scan_all(clips_dir, shots_dir));
+        }
+
+        /// Rescan on a background thread; `poll_rescan` picks the result up. Listing the folders and
+        /// reading every file's size and date ran on the UI thread each time the window was shown,
+        /// and with a big library (or a hard drive) the window froze for a moment as it opened.
+        /// The very first scan still runs right away, so the Library never flashes "Nothing here yet".
+        pub fn rescan_async(&mut self, clips_dir: &Path, shots_dir: &Path) {
+            if !self.scanned {
+                self.rescan(clips_dir, shots_dir);
+                return;
             }
-            cats.sort_by_key(|c| c.to_lowercase());
+            self.scan_gen += 1;
+            let (gen_, slot) = (self.scan_gen, self.pending.clone());
+            let (c, s) = (clips_dir.to_path_buf(), shots_dir.to_path_buf());
+            std::thread::Builder::new()
+                .name("library-scan".into())
+                .spawn(move || {
+                    let r = scan_all(&c, &s);
+                    *slot.lock().unwrap() = Some((gen_, r));
+                    crate::app::core().repaint();
+                })
+                .ok();
+        }
+
+        /// Apply a finished background rescan, if there's one.
+        pub fn poll_rescan(&mut self) {
+            let Some((gen_, r)) = self.pending.lock().unwrap().take() else { return };
+            if gen_ == self.scan_gen {
+                let (mut clips, mut shots, cats) = r;
+                if !self.removed.is_empty() {
+                    clips.retain(|i| !self.removed.contains(&i.path));
+                    shots.retain(|i| !self.removed.contains(&i.path));
+                    self.removed.clear();
+                }
+                self.apply((clips, shots, cats));
+            }
+        }
+
+        fn apply(&mut self, (clips, shots, cats): Scan) {
             self.clips = clips;
             self.shots = shots;
             self.categories = cats;
+            self.scanned = true;
         }
 
         /// Cached metadata; queues thumbnail generation on first request.
@@ -6084,7 +6325,29 @@ mod library {
         pub fn remove(&mut self, path: &Path) {
             self.clips.retain(|i| i.path != path);
             self.shots.retain(|i| i.path != path);
+            self.removed.insert(path.to_path_buf());
         }
+    }
+
+    fn scan_all(clips_dir: &Path, shots_dir: &Path) -> Scan {
+        let mut clips = scan(clips_dir, Kind::Clip, &["mp4", "mkv", "mov"], None);
+        let mut shots = scan(shots_dir, Kind::Shot, &["png", "jpg", "jpeg"], None);
+        let mut cats: Vec<String> = Vec::new();
+        for (dir, kind, exts, out) in [
+            (clips_dir, Kind::Clip, &["mp4", "mkv", "mov"][..], &mut clips),
+            (shots_dir, Kind::Shot, &["png", "jpg", "jpeg"][..], &mut shots),
+        ] {
+            for c in subfolders(dir) {
+                out.extend(scan(&dir.join(&c), kind, exts, Some(c.clone())));
+                if !cats.iter().any(|x| x.eq_ignore_ascii_case(&c)) {
+                    cats.push(c);
+                }
+            }
+            out.sort_by(|a, b| b.modified.cmp(&a.modified));
+            out.truncate(600);
+        }
+        cats.sort_by_key(|c| c.to_lowercase());
+        (clips, shots, cats)
     }
 
     fn thumbs_dir() -> PathBuf {
@@ -10284,9 +10547,23 @@ mod ui {
                             33_300
                         });
                         let el = self.frame_start.elapsed();
-                        if el < cap {
+                        // Focused, and no snip overlay or menu: start the next frame right after a
+                        // screen refresh (timing from DWM), so every refresh shows exactly one new
+                        // frame. A plain timer at "1/Hz" drifts against the real refresh (59.94 vs 60,
+                        // or a 280 Hz screen under the 165 fps cap) and every so often two frames land
+                        // in one refresh and none in the next: microstutter in scrolling and animations.
+                        // Still a timer sleep, never a blocking vsync wait (those stalled the snip
+                        // overlay, see NativeOptions).
+                        let aligned = if focused && !busy {
+                            sys::until_next_refresh((cap * 17 / 20).saturating_sub(el)).filter(|w| *w <= cap * 2)
+                        } else {
+                            None
+                        };
+                        match aligned {
+                            Some(w) => sys::sleep_precise(w),
                             // High-resolution Windows waitable timer: silky frame pacing with 0% CPU spin.
-                            sys::sleep_precise(cap - el);
+                            None if el < cap => sys::sleep_precise(cap - el),
+                            None => {}
                         }
                     }
                 }
@@ -10502,6 +10779,11 @@ mod ui {
                 // Release single-instance lock now so an incoming auto-update or immediate relaunch
                 // can claim it without colliding with this exiting process.
                 sys::release_single_instance();
+                // never linger as an invisible process if closing hangs (a driver, a stuck thread)
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_secs(10));
+                    sys::terminate_self();
+                });
                 // hide first: destroying a visible window made Windows flash it white
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             }
@@ -10602,8 +10884,9 @@ mod ui {
                 }
             }
             if self.core.library_dirty.swap(false, Ordering::SeqCst) {
-                crate::prof::time("rescan", || self.library.rescan(&s.clips_dir, &s.shots_dir));
+                crate::prof::time("rescan", || self.library.rescan_async(&s.clips_dir, &s.shots_dir));
             }
+            self.library.poll_rescan();
             if let Some(p) = self.core.open_in_editor.lock().unwrap().take() {
                 self.open_editor(&p);
             }
@@ -12379,22 +12662,30 @@ mod ui {
             });
             let body_r = Rect::from_min_max(pos2(side.right() + 20.0, main.top() + 58.0), main.max);
             let q = self.search.to_lowercase();
-            let mut pool: Vec<&library::Item> = match (&self.lib_cat, self.lib_tab) {
-                (Some(_), _) | (None, None) => self.library.clips.iter().chain(self.library.shots.iter()).collect(),
-                (None, Some(Kind::Clip)) => self.library.clips.iter().collect(),
-                (None, Some(Kind::Shot)) => self.library.shots.iter().collect(),
+            // positions in library.clips / library.shots (true = shots), not copies: only the cards on
+            // screen are copied below (copying every item each frame cost time with a big library)
+            let items: Vec<(bool, usize)> = {
+                let lib = &self.library;
+                let get = |&(shot, i): &(bool, usize)| if shot { &lib.shots[i] } else { &lib.clips[i] };
+                let clips = (0..lib.clips.len()).map(|i| (false, i));
+                let shots = (0..lib.shots.len()).map(|i| (true, i));
+                let mut pool: Vec<(bool, usize)> = match (&self.lib_cat, self.lib_tab) {
+                    (Some(_), _) | (None, None) => clips.chain(shots).collect(),
+                    (None, Some(Kind::Clip)) => clips.collect(),
+                    (None, Some(Kind::Shot)) => shots.collect(),
+                };
+                pool.retain(|k| {
+                    let i = get(k);
+                    (self.lib_cat.is_none() || i.category == self.lib_cat)
+                        && (q.is_empty() || i.name.to_lowercase().contains(&q) || i.category.as_deref().is_some_and(|c| c.to_lowercase().contains(&q)))
+                });
+                match self.lib_sort {
+                    1 => pool.sort_by(|a, b| get(a).modified.cmp(&get(b).modified)),
+                    2 => pool.sort_by(|a, b| get(b).bytes.cmp(&get(a).bytes)),
+                    _ => pool.sort_by(|a, b| get(b).modified.cmp(&get(a).modified)),
+                }
+                pool
             };
-            match self.lib_sort {
-                1 => pool.sort_by(|a, b| a.modified.cmp(&b.modified)),
-                2 => pool.sort_by(|a, b| b.bytes.cmp(&a.bytes)),
-                _ => pool.sort_by(|a, b| b.modified.cmp(&a.modified)),
-            }
-            let items: Vec<library::Item> = pool
-                .into_iter()
-                .filter(|i| self.lib_cat.is_none() || i.category == self.lib_cat)
-                .filter(|i| q.is_empty() || i.name.to_lowercase().contains(&q) || i.category.as_deref().is_some_and(|c| c.to_lowercase().contains(&q)))
-                .cloned()
-                .collect();
             ui.scope_builder(UiBuilder::new().max_rect(body_r), |ui| {
                 if items.is_empty() {
                     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 260.0), Sense::hover());
@@ -12423,10 +12714,17 @@ mod ui {
                     let rows = items.len().div_ceil(cols);
                     let (area, _) = ui.allocate_exact_size(vec2(w, rows as f32 * (ch + gap)), Sense::hover());
                     let clip = ui.clip_rect();
-                    for (i, item) in items.iter().enumerate() {
+                    for (i, &(shot, idx)) in items.iter().enumerate() {
                         let rect = Rect::from_min_size(area.min + vec2((i % cols) as f32 * (cw + gap), (i / cols) as f32 * (ch + gap)), vec2(cw, ch));
                         if rect.intersects(clip) {
-                            self.media_card(ui, rect, item);
+                            // a card can remove its item (Delete), which shifts the rest: stop for this frame
+                            let item = if shot { self.library.shots.get(idx) } else { self.library.clips.get(idx) }.cloned();
+                            let Some(item) = item else { break };
+                            let n = self.library.clips.len() + self.library.shots.len();
+                            self.media_card(ui, rect, &item);
+                            if self.library.clips.len() + self.library.shots.len() != n {
+                                break;
+                            }
                         }
                     }
                     ui.add_space(24.0);

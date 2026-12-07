@@ -856,6 +856,8 @@ mod settings {
         pub record_key: Hotkey,
         pub buffer_secs: u32,
         pub quality: Quality,
+        /// Custom capture bitrate in Mb/s (`0` = Auto, calculated from Quality, resolution, and frame rate).
+        pub bitrate_mbps: u32,
         pub fps: u32,
         pub monitor: u32,
         pub show_cursor: bool,
@@ -933,6 +935,8 @@ mod settings {
 
     pub const BUFFER_STEPS: [u32; 12] = [5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 300];
     pub const FPS_STEPS: [u32; 5] = [30, 60, 120, 144, 240];
+    /// Stepped capture bitrate choices in Mb/s (`0` = Auto).
+    pub const BITRATE_STEPS: [u32; 14] = [0, 4, 8, 12, 16, 20, 25, 35, 50, 65, 80, 100, 125, 150];
 
     impl Default for Settings {
         fn default() -> Self {
@@ -944,6 +948,7 @@ mod settings {
                 record_key: Hotkey::key(0x79), // F10
                 buffer_secs: 30,
                 quality: Quality::Balanced,
+                bitrate_mbps: 0,
                 fps: 60,
                 monitor: 0,
                 show_cursor: true,
@@ -1016,6 +1021,7 @@ mod settings {
     pub struct CaptureKey {
         fps: u32,
         quality: Quality,
+        bitrate_mbps: u32,
         monitor: u32,
         cursor: bool,
         source: Source,
@@ -1041,6 +1047,13 @@ mod settings {
                     }
                     if !FPS_STEPS.contains(&s.fps) {
                         s.fps = 60;
+                    }
+                    if s.bitrate_mbps > 0 && !BITRATE_STEPS.contains(&s.bitrate_mbps) {
+                        s.bitrate_mbps = BITRATE_STEPS[1..]
+                            .iter()
+                            .copied()
+                            .min_by_key(|&v| v.abs_diff(s.bitrate_mbps))
+                            .unwrap_or(0);
                     }
                     if ![0, 30, 60].contains(&s.blend_fps) {
                         s.blend_fps = 0;
@@ -1074,6 +1087,7 @@ mod settings {
             CaptureKey {
                 fps: self.fps,
                 quality: self.quality,
+                bitrate_mbps: self.bitrate_mbps,
                 monitor: self.monitor,
                 cursor: self.show_cursor,
                 source: self.source,
@@ -1088,11 +1102,19 @@ mod settings {
             }
         }
 
-        pub fn video_kbps(&self, w: u32, h: u32) -> u32 {
+        pub fn auto_video_kbps(&self, w: u32, h: u32) -> u32 {
             let px = (w.max(320) as f64) * (h.max(240) as f64);
             let res = (px / 2_073_600.0).powf(0.8);
             let fps = (self.fps as f64 / 60.0).powf(0.6);
             (self.quality.base_mbps() * res * fps * 1000.0).round() as u32
+        }
+
+        pub fn video_kbps(&self, w: u32, h: u32) -> u32 {
+            if self.bitrate_mbps > 0 {
+                self.bitrate_mbps * 1000
+            } else {
+                self.auto_video_kbps(w, h)
+            }
         }
 
         pub fn audio_tracks(&self) -> usize {
@@ -4131,7 +4153,7 @@ mod engine {
         /// extra encoder speed steps this setup needed (ffmpeg reported duplicated frames: the encoder
         /// couldn't keep up), reset when size / fps / encoder / quality change
         speed_boost: AtomicU32,
-        speed_key: Mutex<Option<(u32, u32, u32, String, u8)>>,
+        speed_key: Mutex<Option<(u32, u32, u32, String, u8, u32)>>,
         /// a recording in progress (see `start_recording`)
         rec: Mutex<Option<Rec>>,
         /// stop flag of the running native capture (see `native`)
@@ -4517,6 +4539,7 @@ mod engine {
                     fps,
                     kbps,
                     quality: s.quality,
+                    custom_bitrate: s.bitrate_mbps > 0,
                     encoder_pref: s.encoder_pref,
                     cursor: s.show_cursor,
                     audio: audio_srcs,
@@ -4627,7 +4650,7 @@ mod engine {
             let g = fps.to_string();
             // encoder effort: from the pixel rate, plus any step-ups this setup needed earlier (see below)
             {
-                let key = (w, h, fps, encoder.to_string(), s.quality as u8);
+                let key = (w, h, fps, encoder.to_string(), s.quality as u8, s.bitrate_mbps);
                 let mut last = self.speed_key.lock().unwrap();
                 if last.as_ref() != Some(&key) {
                     self.speed_boost.store(0, Ordering::SeqCst);
@@ -4635,7 +4658,11 @@ mod engine {
                 }
             }
             let speed = (speed_tier(w, h, fps) as u32 + self.speed_boost.load(Ordering::SeqCst)).min(3) as u8;
-            for x in encoder_args(encoder, &k, &max, &buf, &g, true, s.quality, fps, speed) {
+            let mut ea = encoder_args(encoder, &k, &max, &buf, &g, true, s.quality, fps, speed);
+            if s.bitrate_mbps > 0 {
+                apply_custom_bitrate(&mut ea, encoder, &k);
+            }
+            for x in ea {
                 arg(&x);
             }
             for x in ["-fps_mode", "cfr", "-r", &g] {
@@ -5350,6 +5377,25 @@ mod engine {
             out.extend(["-tune".into(), "zerolatency".into(), "-threads".into(), "2".into()]);
         }
         out
+    }
+
+    /// When an explicit bitrate is requested, strip constant-quality flags (`-cq` / `-crf`) so NVENC
+    /// and x264 actually target the requested bitrate instead of stopping early at a quality floor.
+    pub fn apply_custom_bitrate(args: &mut Vec<String>, encoder: &str, k: &str) {
+        match codec(encoder) {
+            "h264_nvenc" => {
+                if let Some(i) = args.iter().position(|a| a == "-cq") {
+                    args.drain(i..i + 2);
+                }
+            }
+            "libx264" => {
+                if let Some(i) = args.iter().position(|a| a == "-crf") {
+                    args.drain(i..i + 2);
+                    args.extend(["-b:v".into(), k.to_string()]);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Turn a stopped recording into .mp4 files next to it (lossless remux; one file per part). Returns
@@ -7442,8 +7488,29 @@ mod editor {
     #[derive(Clone, Copy, PartialEq)]
     enum Res {
         Original,
-        P1080,
         P720,
+        P1080,
+        P1440,
+        P2160,
+    }
+
+    impl Res {
+        fn target_short(self) -> Option<f32> {
+            match self {
+                Res::Original => None,
+                Res::P720 => Some(720.0),
+                Res::P1080 => Some(1080.0),
+                Res::P1440 => Some(1440.0),
+                Res::P2160 => Some(2160.0),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Enhance {
+        Off,
+        Crisp,
+        Ultra,
     }
 
     #[derive(Clone, Copy, PartialEq)]
@@ -7481,6 +7548,7 @@ mod editor {
         blend: Blend,
         blend_fps: u32,
         res: Res,
+        enhance: Enhance,
         size: Size,
         tool: Tool,
         name: String,
@@ -7506,6 +7574,7 @@ mod editor {
                 blend: s.blend,
                 blend_fps: s.blend_fps,
                 res: Res::Original,
+                enhance: Enhance::Off,
                 size: Size::Original,
                 tool: Tool::Trim,
                 name: format!("Ferrocap_Edit_{}", sys::timestamp()),
@@ -7609,8 +7678,40 @@ mod editor {
                 && self.aspect == Aspect::Original
                 && self.blend == Blend::Off
                 && self.res == Res::Original
+                && self.enhance == Enhance::Off
                 && self.size == Size::Original
                 && self.tracks.iter().enumerate().all(|(i, t)| t.0 == (i == 0) && (t.1 - 1.0).abs() < 0.01)
+        }
+
+        /// Returns `(src_w, src_h, out_w, out_h)` after crop and resolution scaling (supports both
+        /// upscaling and downscaling, clamped to even H.264-compatible dimensions <= 4096).
+        fn output_dims(&self) -> (u32, u32, u32, u32) {
+            let (sw, sh) = (self.probe.width.max(2), self.probe.height.max(2));
+            let (cw, ch) = if self.aspect != Aspect::Original {
+                (
+                    ((self.crop[2] * sw as f32) as u32 & !1).max(16),
+                    ((self.crop[3] * sh as f32) as u32 & !1).max(16),
+                )
+            } else {
+                (sw & !1, sh & !1)
+            };
+            let Some(th) = self.res.target_short() else {
+                return (cw, ch, cw, ch);
+            };
+            let (ow, oh) = (cw as f32, ch as f32);
+            let short = ow.min(oh);
+            if (short - th).abs() < 2.0 {
+                return (cw, ch, cw, ch);
+            }
+            let mut k = th / short;
+            // keep within hardware H.264 4096-px dimension limit (e.g. 21:9 ultrawide at 4K)
+            let max_edge = (ow * k).max(oh * k);
+            if max_edge > 4096.0 {
+                k *= 4096.0 / max_edge;
+            }
+            let tw = (((ow * k).round() as u32).max(16) + 1) & !1;
+            let th_out = (((oh * k).round() as u32).max(16) + 1) & !1;
+            (cw, ch, tw.min(4096), th_out.min(4096))
         }
 
         fn split(&mut self) {
@@ -7674,32 +7775,31 @@ mod editor {
                 let n = self.segs.len();
                 let has_a = !on.is_empty();
                 g.push(format!("{concat_in}concat=n={n}:v=1:a={}[vc]{}", has_a as u8, if has_a { "[ac]" } else { "" }));
-                // crop / scale / blend
+                // crop / upscale / enhance / blend
                 let (sw, sh) = (self.probe.width as f32, self.probe.height as f32);
                 let mut post: Vec<String> = Vec::new();
-                let (mut ow, mut oh) = (sw, sh);
                 if self.aspect != Aspect::Original {
                     let [x, y, w, h] = self.crop;
                     let cw = ((w * sw) as u32 & !1).max(16);
                     let chh = ((h * sh) as u32 & !1).max(16);
                     post.push(format!("crop={cw}:{chh}:{}:{}", (x * sw) as u32, (y * sh) as u32));
-                    ow = cw as f32;
-                    oh = chh as f32;
                 }
-                let target_h = match self.res {
-                    Res::P1080 => Some(1080.0),
-                    Res::P720 => Some(720.0),
-                    Res::Original => None,
-                };
-                if let Some(th) = target_h {
-                    let short = ow.min(oh);
-                    if short > th {
-                        if ow >= oh { post.push(format!("scale=-2:{th}")) } else { post.push(format!("scale={th}:-2")) }
-                        let k = th / short;
-                        ow *= k;
-                        oh *= k;
-                    }
+                let (cw, ch, tw, th_out) = self.output_dims();
+                let scaling = tw != cw || th_out != ch;
+                let upscaling = tw > cw || th_out > ch;
+                if self.enhance == Enhance::Ultra {
+                    // Gently clean compression noise/blocking before upscaling or sharpening so artifacts aren't amplified.
+                    post.push("hqdn3d=1.2:1.2:3:3".into());
                 }
+                if scaling {
+                    post.push(format!("scale={tw}:{th_out}:flags=lanczos+accurate_rnd+full_chroma_int"));
+                }
+                match self.enhance {
+                    Enhance::Off => {}
+                    Enhance::Crisp => post.push("cas=0.35".into()),
+                    Enhance::Ultra => post.push("cas=0.50".into()),
+                }
+                let (ow, oh) = (tw as f32, th_out as f32);
                 let mut out_fps = self.probe.fps;
                 if self.blend != Blend::Off {
                     out_fps = blend_out_fps(self.probe.fps, self.blend_fps);
@@ -7713,9 +7813,31 @@ mod editor {
                 if has_a {
                     args.extend(["-map".into(), "[ac]".into()]);
                 }
-                // bitrate
+                // bitrate & quality preset
+                let exp_q = match self.enhance {
+                    Enhance::Ultra => crate::settings::Quality::Ultra,
+                    Enhance::Crisp => match s.quality {
+                        crate::settings::Quality::Ultra => crate::settings::Quality::Ultra,
+                        _ => crate::settings::Quality::High,
+                    },
+                    Enhance::Off if upscaling => match s.quality {
+                        crate::settings::Quality::Ultra => crate::settings::Quality::Ultra,
+                        _ => crate::settings::Quality::High,
+                    },
+                    Enhance::Off => s.quality,
+                };
+                let base_kbps = match self.enhance {
+                    Enhance::Ultra => 48_000.0,
+                    Enhance::Crisp => 32_000.0,
+                    Enhance::Off if upscaling => 28_000.0,
+                    Enhance::Off => 18_000.0,
+                };
                 let px = (ow * oh) as f64;
-                let mut kbps = (18_000.0 * (px / 2_073_600.0).powf(0.8) * (out_fps / 60.0).powf(0.6)) as u32;
+                let mut kbps = (base_kbps * (px / 2_073_600.0).powf(0.8) * (out_fps / 60.0).powf(0.6)) as u32;
+                if s.bitrate_mbps > 0 && self.size == Size::Original && !upscaling && self.enhance == Enhance::Off {
+                    kbps = kbps.max(s.bitrate_mbps * 1000);
+                }
+                kbps = kbps.clamp(1_000, 160_000);
                 let limit_mb = match self.size {
                     Size::Mb25 => Some(24.0),
                     Size::Mb10 => Some(9.5),
@@ -7728,15 +7850,11 @@ mod editor {
                 let enc = s.encoder_pref.codec().map(String::from).or(s.encoder.clone()).unwrap_or_else(|| "libx264".into());
                 let gop = (out_fps.round() as u32 * 2).to_string();
                 let k = format!("{kbps}k");
-                let max = format!("{}k", if limit_mb.is_some() { kbps } else { kbps * 3 / 2 });
-                let buf = format!("{}k", kbps * 2);
-                let mut ea = crate::engine::encoder_args(&enc, &k, &max, &buf, &gop, false, s.quality, out_fps.round() as u32, 0);
-                if limit_mb.is_some() && enc == "libx264" {
-                    // crf ignores the size budget: use plain bitrate mode
-                    if let Some(i) = ea.iter().position(|a| a == "-crf") {
-                        ea.drain(i..i + 2);
-                        ea.extend(["-b:v".into(), k.clone()]);
-                    }
+                let max = format!("{}k", if limit_mb.is_some() { kbps } else { (kbps * 3 / 2).min(200_000) });
+                let buf = format!("{}k", (kbps * 2).min(250_000));
+                let mut ea = crate::engine::encoder_args(&enc, &k, &max, &buf, &gop, false, exp_q, out_fps.round() as u32, 0);
+                if limit_mb.is_some() {
+                    crate::engine::apply_custom_bitrate(&mut ea, &enc, &k);
                 }
                 args.extend(ea);
                 if has_a {
@@ -7912,24 +8030,30 @@ mod editor {
 
             // ---------------- side panel
             frame_box(&painter, side);
-            ui.scope_builder(egui::UiBuilder::new().max_rect(side.shrink2(vec2(18.0, 16.0))), |ui| {
+            let side_inner = side.shrink2(vec2(18.0, 16.0));
+            let back_h = 38.0;
+            let body_r = Rect::from_min_max(side_inner.min, pos2(side_inner.right(), (side_inner.bottom() - back_h).max(side_inner.top() + 80.0)));
+            let back_r = Rect::from_min_max(pos2(side_inner.left(), body_r.bottom() + 6.0), side_inner.max);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(body_r), |ui| {
                 ui.horizontal(|ui| {
                     let mut t = self.tool;
                     segmented(ui, &mut t, &[(Tool::Trim, "Trim"), (Tool::Crop, "Crop"), (Tool::Audio, "Audio"), (Tool::Export, "Export")], 72.0);
                     self.tool = t;
                 });
-                ui.add_space(14.0);
-                match self.tool {
-                    Tool::Trim => self.panel_trim(ui),
-                    Tool::Crop => self.panel_crop(ui),
-                    Tool::Audio => self.panel_audio(ui),
-                    Tool::Export => self.panel_export(ui),
-                }
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    if button(ui, "← Back to library").clicked() {
-                        close = true;
+                ui.add_space(12.0);
+                egui::ScrollArea::vertical().id_salt("editor-side").auto_shrink([false, false]).show(ui, |ui| {
+                    match self.tool {
+                        Tool::Trim => self.panel_trim(ui),
+                        Tool::Crop => self.panel_crop(ui),
+                        Tool::Audio => self.panel_audio(ui),
+                        Tool::Export => self.panel_export(ui),
                     }
                 });
+            });
+            ui.scope_builder(egui::UiBuilder::new().max_rect(back_r), |ui| {
+                if button(ui, "← Back to library").clicked() {
+                    close = true;
+                }
             });
 
             // ---------------- timeline
@@ -8085,7 +8209,29 @@ mod editor {
             ui.add(egui::TextEdit::singleline(&mut self.name).font(body(13.5)).desired_width(f32::INFINITY));
             ui.add_space(10.0);
             ui.label(egui::RichText::new("RESOLUTION").font(mono_bold(10.5)).color(p.dim));
-            segmented(ui, &mut self.res, &[(Res::Original, "Source"), (Res::P1080, "1080p"), (Res::P720, "720p")], 92.0);
+            segmented(
+                ui,
+                &mut self.res,
+                &[(Res::Original, "Source"), (Res::P720, "720p"), (Res::P1080, "1080p"), (Res::P1440, "1440p"), (Res::P2160, "4K")],
+                55.0,
+            );
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new("UPSCALE & QUALITY").font(mono_bold(10.5)).color(p.dim));
+            segmented(ui, &mut self.enhance, &[(Enhance::Off, "Standard"), (Enhance::Crisp, "Crisp"), (Enhance::Ultra, "Ultra")], 92.0);
+            let (cw, ch, tw, th_out) = self.output_dims();
+            let upscaling = tw > cw || th_out > ch;
+            let qual_note = match (upscaling, self.enhance) {
+                (true, Enhance::Off) => Some(format!("Upscales {cw}×{ch} → {tw}×{th_out} with Lanczos scaling.")),
+                (true, Enhance::Crisp) => Some(format!("Upscales {cw}×{ch} → {tw}×{th_out} with Lanczos + adaptive sharpening.")),
+                (true, Enhance::Ultra) => Some(format!("Upscales {cw}×{ch} → {tw}×{th_out} with denoise, Lanczos, CAS sharpening & Ultra bitrate.")),
+                (false, Enhance::Crisp) => Some("Adds adaptive edge sharpening & higher export bitrate.".into()),
+                (false, Enhance::Ultra) => Some("Cleans compression noise, sharpens detail & exports at Ultra quality.".into()),
+                (false, Enhance::Off) => None,
+            };
+            if let Some(note) = qual_note {
+                ui.add_space(4.0);
+                hint(ui, &note);
+            }
             ui.add_space(10.0);
             ui.label(egui::RichText::new("FILE SIZE").font(mono_bold(10.5)).color(p.dim));
             segmented(ui, &mut self.size, &[(Size::Original, "Best"), (Size::Mb25, "≤ 25 MB"), (Size::Mb10, "≤ 10 MB")], 92.0);
@@ -8109,7 +8255,14 @@ mod editor {
             }
             ui.add_space(14.0);
             let lossless = self.is_lossless();
-            let mode = if lossless { "Lossless copy · instant" } else { "Re-encode on the GPU" };
+            let mode = if lossless {
+                "Lossless copy · instant"
+            } else if upscaling || self.enhance != Enhance::Off {
+                "Upscale & re-encode on GPU"
+            } else {
+                "Re-encode on the GPU"
+            };
+            stat_line(ui, "Output", &format!("{tw} × {th_out}"), if upscaling { p.accent } else { p.text });
             stat_line(ui, "Length", &fmt_t(self.kept_duration()), p.text);
             stat_line(ui, "Mode", mode, if lossless { p.accent } else { p.muted });
             ui.add_space(12.0);
@@ -10233,7 +10386,7 @@ mod ui {
     use crate::engine::{State, Stats, encoder_label};
     use crate::library::{self, Kind, Library};
     use crate::settings::{
-        AppTrack, BUFFER_STEPS, Blend, EncoderPref, FPS_STEPS, GAME, Quality, Settings, ShotMode, Source, ThemeId,
+        AppTrack, BITRATE_STEPS, BUFFER_STEPS, Blend, EncoderPref, FPS_STEPS, GAME, Quality, Settings, ShotMode, Source, ThemeId,
     };
     use crate::theme::*;
     use crate::{procs, sys};
@@ -12058,12 +12211,17 @@ mod ui {
             let title = game.as_ref().map(|g| g.name.clone()).unwrap_or_else(|| "Desktop capture".into());
             pt.text(pos2(hdr_icon.right() + 14.0, right.top() + 13.0), Align2::LEFT_CENTER, &title, display(21.0), p.text);
             let src = if stats.info.source.is_empty() { "Starting…".to_string() } else { stats.info.source.clone() };
-            let sub = format!("{src}  ·  {}  ·  {} fps  ·  {}", encoder_label(&stats.info.encoder), stats.info.fps.max(s.fps.min(stats.info.fps.max(1))), match s.quality {
-                crate::settings::Quality::Low => "Low",
-                crate::settings::Quality::Balanced => "Balanced",
-                crate::settings::Quality::High => "High",
-                crate::settings::Quality::Ultra => "Ultra",
-            });
+            let q_lbl = if s.bitrate_mbps > 0 {
+                format!("{} Mb/s", s.bitrate_mbps)
+            } else {
+                match s.quality {
+                    crate::settings::Quality::Low => "Low".into(),
+                    crate::settings::Quality::Balanced => "Balanced".into(),
+                    crate::settings::Quality::High => "High".into(),
+                    crate::settings::Quality::Ultra => "Ultra".into(),
+                }
+            };
+            let sub = format!("{src}  ·  {}  ·  {} fps  ·  {q_lbl}", encoder_label(&stats.info.encoder), stats.info.fps.max(s.fps.min(stats.info.fps.max(1))));
             pt.text(pos2(hdr_icon.right() + 14.0, right.top() + 34.0), Align2::LEFT_CENTER, sub, body(12.5), p.muted);
 
             // Pause/Resume quick button + refined pulsing status pill
@@ -13900,10 +14058,34 @@ mod ui {
                         s.buffer_secs = BUFFER_STEPS[idx];
                     }
                 });
+                let auto_kb = s.auto_video_kbps(mon.w as u32, mon.h as u32);
                 let kb = s.video_kbps(mon.w as u32, mon.h as u32);
-                row(ui, w, "Quality", &format!("H.264 at {:.0} Mb/s for {}×{}.", kb as f32 / 1000.0, mon.w, mon.h), false, |ui| {
+                let q_desc = if s.bitrate_mbps == 0 {
+                    format!("H.264 at {:.0} Mb/s for {}×{}.", kb as f32 / 1000.0, mon.w, mon.h)
+                } else {
+                    format!("Encoder preset (using custom {} Mb/s bitrate below).", s.bitrate_mbps)
+                };
+                row(ui, w, "Quality", &q_desc, false, |ui| {
                     let opts: Vec<(Quality, &str)> = Quality::ALL.iter().map(|q| (*q, q.name())).collect();
                     segmented(ui, &mut s.quality, &opts, 82.0);
+                });
+                let br_desc = if s.bitrate_mbps == 0 {
+                    format!("Auto ({:.0} Mb/s for {}×{} at {} fps). Drag right for sharper clips, left for smaller files.", auto_kb as f32 / 1000.0, mon.w, mon.h, s.fps)
+                } else {
+                    format!("Custom target ({} Mb/s, peak {} Mb/s). Higher is sharper; lower uses less RAM and disk.", s.bitrate_mbps, s.bitrate_mbps * 3 / 2)
+                };
+                row(ui, w, "Bitrate", &br_desc, false, |ui| {
+                    let (vr, _) = ui.allocate_exact_size(vec2(96.0, 28.0), Sense::hover());
+                    let (lbl, col) = if s.bitrate_mbps == 0 {
+                        ("Auto".to_string(), p.accent)
+                    } else {
+                        (format!("{} Mb/s", s.bitrate_mbps), if est > 2_000_000_000 { p.warn } else { p.text })
+                    };
+                    ui.painter().text(vr.right_center(), Align2::RIGHT_CENTER, lbl, display(18.0), col);
+                    let mut idx = BITRATE_STEPS.iter().position(|&v| v == s.bitrate_mbps).unwrap_or(0);
+                    if step_slider(ui, &mut idx, BITRATE_STEPS.len(), 300.0) {
+                        s.bitrate_mbps = BITRATE_STEPS[idx];
+                    }
                 });
                 row(ui, w, "Frame rate", "Higher is smoother. 240 gives the best motion blur (needs a strong GPU).", false, |ui| {
                     let labels: Vec<String> = FPS_STEPS.iter().map(|f| f.to_string()).collect();

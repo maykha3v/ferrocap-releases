@@ -220,6 +220,7 @@ pub struct Params {
     pub fps: u32,
     pub kbps: u32,
     pub quality: crate::settings::Quality,
+    pub custom_bitrate: bool,
     pub encoder_pref: crate::settings::EncoderPref,
     pub cursor: bool,
     pub audio: Vec<(audio::Source, String)>,
@@ -381,7 +382,7 @@ pub fn probe_main() -> i32 {
             }
             let Ok(gpu) = make_gpu(&a) else { continue };
             for act in encs {
-                if VideoEnc::new(&act, &gpu, 1280, 720, 60, 8_000, crate::settings::Quality::High).is_ok() {
+                if VideoEnc::new(&act, &gpu, 1280, 720, 60, 8_000, crate::settings::Quality::High, false).is_ok() {
                     return true;
                 }
             }
@@ -1306,7 +1307,7 @@ fn negotiate_output_type(mft: &IMFTransform, w: u32, h: u32, fps: u32, bps: u32)
 }
 
 impl VideoEnc {
-    fn new(act: &IMFActivate, gpu: &Gpu, w: u32, h: u32, fps: u32, kbps: u32, q: crate::settings::Quality) -> windows::core::Result<Self> {
+    fn new(act: &IMFActivate, gpu: &Gpu, w: u32, h: u32, fps: u32, kbps: u32, q: crate::settings::Quality, custom_bitrate: bool) -> windows::core::Result<Self> {
         use crate::settings::Quality;
         unsafe {
             let mft: IMFTransform = act.ActivateObject()?;
@@ -1339,12 +1340,17 @@ impl VideoEnc {
                 qs = qs.min(33);
             }
             // the quality floor (like the old path's constant-quality target): easy scenes stop here
-            // instead of spending the whole bitrate
-            let min_qp: u32 = match q {
-                Quality::Low => 26,
-                Quality::Balanced => 22,
-                Quality::High => 18,
-                Quality::Ultra => 15,
+            // instead of spending the whole bitrate. When the user picked an explicit custom bitrate,
+            // keep the floor low so a higher bitrate target isn't starved by the quality preset.
+            let min_qp: u32 = if custom_bitrate {
+                10
+            } else {
+                match q {
+                    Quality::Low => 26,
+                    Quality::Balanced => 22,
+                    Quality::High => 18,
+                    Quality::Ultra => 15,
+                }
             };
             let apply = |c: &ICodecAPI| -> String {
                 let mut failed = Vec::new();
@@ -1950,7 +1956,7 @@ pub fn start(p: Params) -> Result<Session, String> {
         };
         for act in encs {
             let name = activate_name(&act);
-            match VideoEnc::new(&act, &gpu, w, h, fps, p.kbps, p.quality) {
+            match VideoEnc::new(&act, &gpu, w, h, fps, p.kbps, p.quality, p.custom_bitrate) {
                 Ok(e) => {
                     log_line(&format!("encoder: {name} on '{aname}' luid {:x}, {w}x{h} up to {fps} fps, {} kbps", luid_of(&a), p.kbps));
                     chosen = Some((gpu, e, vendor_label(&a)));
@@ -2228,6 +2234,7 @@ pub fn self_test(spec: &str) {
         fps,
         kbps: 40_000,
         quality: crate::settings::Quality::High,
+        custom_bitrate: false,
         encoder_pref: crate::settings::EncoderPref::Auto,
         cursor: true,
         fixed: None,

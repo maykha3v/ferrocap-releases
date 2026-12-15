@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 320" width="860" height="320" font-family="Segoe UI, Helvetica, Arial, sans-serif">
 <style>.t{fill:#8b8f98}.g{stroke:#8b8f98;stroke-opacity:.18}.h{fill:#8b8f98;font-weight:600}</style>
 <text x="56" y="26" class="h" font-size="15">Ferrocap downloads</text>
-<text x="56" y="46" class="t" font-size="12">Updated 2026-12-14 · total 368 downloads · 116 first launches</text>
+<text x="56" y="46" class="t" font-size="12">Updated 2026-12-15 · total 369 downloads · 118 first launches</text>
 <rect x="566" y="18" width="12" height="3" rx="1.5" fill="#ff6a1a"/>
 <text x="584" y="24" class="t" font-size="12">Downloads</text>
 <rect x="676" y="18" width="12" height="3" rx="1.5" fill="#4ea1ff"/>
@@ -17,15 +17,15 @@
 <line x1="56" x2="836" y1="64.0" y2="64.0" class="g"/>
 <text x="48" y="68.0" class="t" font-size="11" text-anchor="end">400</text>
 <text x="56.0" y="302" class="t" font-size="11" text-anchor="middle">11-19</text>
-<text x="212.0" y="302" class="t" font-size="11" text-anchor="middle">11-24</text>
-<text x="368.0" y="302" class="t" font-size="11" text-anchor="middle">11-29</text>
-<text x="524.0" y="302" class="t" font-size="11" text-anchor="middle">12-04</text>
-<text x="680.0" y="302" class="t" font-size="11" text-anchor="middle">12-09</text>
-<text x="836.0" y="302" class="t" font-size="11" text-anchor="middle">12-14</text>
+<text x="206.0" y="302" class="t" font-size="11" text-anchor="middle">11-24</text>
+<text x="356.0" y="302" class="t" font-size="11" text-anchor="middle">11-29</text>
+<text x="536.0" y="302" class="t" font-size="11" text-anchor="middle">12-05</text>
+<text x="686.0" y="302" class="t" font-size="11" text-anchor="middle">12-10</text>
+<text x="836.0" y="302" class="t" font-size="11" text-anchor="middle">12-15</text>
 <defs><linearGradient id="a" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ff6a1a" stop-opacity=".28"/><stop offset="1" stop-color="#ff6a1a" stop-opacity="0"/></linearGradient></defs>
-<path d="M56.0,272.3 L87.2,255.3 L118.4,233.1 L149.6,219.8 L180.8,202.3 L212.0,196.0 L243.2,194.9 L274.4,183.2 L305.6,181.1 L336.8,167.9 L368.0,163.1 L399.2,153.0 L430.4,146.2 L461.6,135.6 L492.8,130.8 L524.0,123.4 L555.2,120.7 L586.4,112.2 L617.6,99.5 L648.8,93.2 L680.0,91.6 L711.2,91.6 L742.4,84.1 L773.6,83.1 L804.8,81.0 L836.0,81.0 L836.0,276.0 L56.0,276.0 Z" fill="url(#a)"/>
-<path d="M56.0,274.9 L87.2,269.1 L118.4,249.5 L149.6,246.3 L180.8,244.7 L212.0,244.2 L243.2,244.2 L274.4,243.1 L305.6,242.6 L336.8,234.7 L368.0,234.7 L399.2,234.1 L430.4,233.6 L461.6,230.9 L492.8,228.8 L524.0,219.8 L555.2,219.3 L586.4,219.3 L617.6,219.3 L648.8,218.8 L680.0,218.2 L711.2,218.2 L742.4,216.1 L773.6,215.6 L804.8,215.1 L836.0,214.5" fill="none" stroke="#4ea1ff" stroke-width="2" stroke-linejoin="round"/>
-<path d="M56.0,272.3 L87.2,255.3 L118.4,233.1 L149.6,219.8 L180.8,202.3 L212.0,196.0 L243.2,194.9 L274.4,183.2 L305.6,181.1 L336.8,167.9 L368.0,163.1 L399.2,153.0 L430.4,146.2 L461.6,135.6 L492.8,130.8 L524.0,123.4 L555.2,120.7 L586.4,112.2 L617.6,99.5 L648.8,93.2 L680.0,91.6 L711.2,91.6 L742.4,84.1 L773.6,83.1 L804.8,81.0 L836.0,81.0" fill="none" stroke="#ff6a1a" stroke-width="2.5" stroke-linejoin="round"/>
-<circle cx="836.0" cy="214.5" r="4" fill="#4ea1ff"/>
-<circle cx="836.0" cy="81.0" r="4" fill="#ff6a1a"/>
+<path d="M56.0,272.3 L86.0,255.3 L116.0,233.1 L146.0,219.8 L176.0,202.3 L206.0,196.0 L236.0,194.9 L266.0,183.2 L296.0,181.1 L326.0,167.9 L356.0,163.1 L386.0,153.0 L416.0,146.2 L446.0,135.6 L476.0,130.8 L506.0,123.4 L536.0,120.7 L566.0,112.2 L596.0,99.5 L626.0,93.2 L656.0,91.6 L686.0,91.6 L716.0,84.1 L746.0,83.1 L776.0,81.0 L806.0,81.0 L836.0,80.4 L836.0,276.0 L56.0,276.0 Z" fill="url(#a)"/>
+<path d="M56.0,274.9 L86.0,269.1 L116.0,249.5 L146.0,246.3 L176.0,244.7 L206.0,244.2 L236.0,244.2 L266.0,243.1 L296.0,242.6 L326.0,234.7 L356.0,234.7 L386.0,234.1 L416.0,233.6 L446.0,230.9 L476.0,228.8 L506.0,219.8 L536.0,219.3 L566.0,219.3 L596.0,219.3 L626.0,218.8 L656.0,218.2 L686.0,218.2 L716.0,216.1 L746.0,215.6 L776.0,215.1 L806.0,214.5 L836.0,213.5" fill="none" stroke="#4ea1ff" stroke-width="2" stroke-linejoin="round"/>
+<path d="M56.0,272.3 L86.0,255.3 L116.0,233.1 L146.0,219.8 L176.0,202.3 L206.0,196.0 L236.0,194.9 L266.0,183.2 L296.0,181.1 L326.0,167.9 L356.0,163.1 L386.0,153.0 L416.0,146.2 L446.0,135.6 L476.0,130.8 L506.0,123.4 L536.0,120.7 L566.0,112.2 L596.0,99.5 L626.0,93.2 L656.0,91.6 L686.0,91.6 L716.0,84.1 L746.0,83.1 L776.0,81.0 L806.0,81.0 L836.0,80.4" fill="none" stroke="#ff6a1a" stroke-width="2.5" stroke-linejoin="round"/>
+<circle cx="836.0" cy="213.5" r="4" fill="#4ea1ff"/>
+<circle cx="836.0" cy="80.4" r="4" fill="#ff6a1a"/>
 </svg>

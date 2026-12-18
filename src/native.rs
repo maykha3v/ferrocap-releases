@@ -415,17 +415,28 @@ fn probe_ok() -> bool {
     let key = probe_key();
     // the last launch died while starting the native capture
     let pending = dir.join(PENDING_FILE);
+    let prev = std::fs::read_to_string(&file).unwrap_or_default();
+    let prev_verdict = {
+        let mut l = prev.lines();
+        if l.next() == Some(key.as_str()) { l.next().unwrap_or("").to_string() } else { String::new() }
+    };
     if pending.exists() {
         let _ = std::fs::remove_file(&pending);
-        log_line("Ferrocap closed while starting the native capture last time: using the ffmpeg capture path");
-        let _ = std::fs::write(&file, format!("{key}\nfail (closed during capture start)\n"));
-        return false;
-    }
-    if let Ok(txt) = std::fs::read_to_string(&file) {
-        let mut l = txt.lines();
-        if l.next() == Some(key.as_str()) {
-            return l.next().is_some_and(|v| v.starts_with("ok"));
+        // Two strikes: one unexplained close (Task Manager, a shutdown, a power blip) used to switch
+        // the native capture off for good, leaving every clip on the ffmpeg fallback with its
+        // repeated frames. Only a second close in a row (no clean run in between) means the driver.
+        if prev_verdict.starts_with("strike") {
+            log_line("Ferrocap closed while starting the native capture twice in a row: using the ffmpeg capture path");
+            let _ = std::fs::write(&file, format!("{key}\nfail (closed during capture start)\n"));
+            return false;
         }
+        log_line("Ferrocap closed while starting the native capture last time: trying it once more");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(&file, format!("{key}\nstrike (closed during capture start once)\n"));
+        return true;
+    }
+    if !prev_verdict.is_empty() {
+        return prev_verdict.starts_with("ok") || prev_verdict.starts_with("strike");
     }
     let Ok(exe) = std::env::current_exe() else { return false };
     let verdict = {
@@ -469,6 +480,20 @@ pub fn start_pending() {
 /// The native capture started and ran, or failed without taking Ferrocap down: clear the mark.
 pub fn start_settled() {
     let _ = std::fs::remove_file(crate::settings::cache_dir().join(PENDING_FILE));
+}
+
+/// The native capture ran for a few seconds: settled, and any earlier strike is forgiven.
+pub fn start_ok() {
+    start_settled();
+    let file = crate::settings::cache_dir().join(PROBE_FILE);
+    if let Ok(txt) = std::fs::read_to_string(&file) {
+        let mut l = txt.lines();
+        if let (Some(key), Some(v)) = (l.next(), l.next()) {
+            if v.starts_with("strike") {
+                let _ = std::fs::write(&file, format!("{key}\nok\n"));
+            }
+        }
+    }
 }
 
 /// Is the native pipeline usable on this PC (any hardware H.264 encoder exists)? Cached.

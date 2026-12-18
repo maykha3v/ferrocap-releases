@@ -4555,7 +4555,7 @@ mod engine {
                         // ran for a few seconds without taking Ferrocap down: settled
                         std::thread::spawn(|| {
                             std::thread::sleep(Duration::from_secs(6));
-                            crate::native::start_settled();
+                            crate::native::start_ok();
                         });
                     }
                     Err(e) => {
@@ -5269,7 +5269,11 @@ mod engine {
         if monitor_hz == 0 {
             return fps;
         }
-        monitor_hz.min(fps * 2).max(fps)
+        // From 120 fps up, sample every refresh (up to 3x the clip's rate): at 2x a game whose frame times
+        // wobble (CS2 at ~270 fps on a 280 Hz screen) still missed ~6 slots a second in a 120 fps clip,
+        // each one a repeated frame that reads as a micro-stutter.
+        let mult = if fps >= 120 { 3 } else { 2 };
+        monitor_hz.min(fps * mult).max(fps)
     }
 
     /// How much faster than its quality setting the encoder has to run to keep up in real time, from the
@@ -11515,15 +11519,17 @@ mod ui {
             let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
             let in_game_bg = !focused && procs::game_name().is_some();
             let native_ms = (1000 / sys::primary_hz().max(60)).clamp(6, 16) as u64;
+            // Live only has slow, self-timed motion (the bitrate curve asks for 60 fps itself); Editor
+            // playback and scrubbing ask for their own frames. Neither needs the monitor's full rate when idle.
             let every = if in_game_bg {
                 // game is running while Ferrocap sits unfocused (e.g. on a second monitor):
                 // throttle UI redraws to ~5 fps so Ferrocap uses virtually zero GPU/CPU
                 200
             } else {
                 match self.page {
-                    Page::Live if focused => native_ms,
+                    Page::Live if focused => 16,
                     Page::Live => 66,
-                    Page::Editor if focused => native_ms,
+                    Page::Editor if focused => 33,
                     Page::Editor => 50,
                     _ if self.rebinding.is_some() => native_ms,
                     _ if focused => 60,
@@ -12597,8 +12603,10 @@ mod ui {
                         pt.galley(pr.center() - g.size() / 2.0, g, p.bg);
                     }
                 }
+                // the curve scrolls only a few pixels a second: 60 fps is plenty (pointer movement still
+                // redraws at once), instead of redrawing the whole app at the monitor's 144-280 Hz
                 if ui.input(|i| i.viewport().focused).unwrap_or(true) {
-                    ui.ctx().request_repaint();
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
                 } else {
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(66));
                 }

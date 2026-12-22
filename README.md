@@ -12,7 +12,7 @@
 
 ## Download
 
-**[Download Ferrocap.exe](https://github.com/maykha3v/ferrocap-releases/releases/latest/download/Ferrocap.exe)** (Windows 10 / 11, about 11 MB)
+**[Download Ferrocap.exe](https://github.com/maykha3v/ferrocap-releases/releases/latest/download/Ferrocap.exe)** (Windows 10 / 11, about 18 MB)
 
 On first launch Ferrocap downloads its capture engine once (about 88 MB). After that it runs from the tray and updates itself.
 

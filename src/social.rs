@@ -1991,10 +1991,10 @@ impl SocialUi {
                 for (g, label) in &games {
                     let on = &self.game == g;
                     let g2 = ui.painter().layout_no_wrap(label.clone(), semibold(13.0), p.text);
-                    let (cr, resp) = ui.allocate_exact_size(vec2(g2.size().x + 26.0, 32.0), Sense::click());
+                    let (cr, resp) = ui.allocate_exact_size(vec2(g2.size().x + 26.0, 34.0), Sense::click());
                     let hv = resp.hovered();
-                    ui.painter().rect_filled(cr, CornerRadius::same(16), if on { p.text } else if hv { p.panel3 } else { p.panel2 });
-                    ui.painter().text(cr.center(), Align2::CENTER_CENTER, label, semibold(13.0), if on { p.bg } else { p.muted });
+                    ui.painter().rect_filled(cr, CornerRadius::same(8), if on { p.panel3 } else if hv { p.panel2 } else { Color32::TRANSPARENT });
+                    ui.painter().text(cr.center(), Align2::CENTER_CENTER, label, semibold(13.0), if on || hv { p.text } else { p.muted });
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
                         self.game = g.clone();
                         changed = true;

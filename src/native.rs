@@ -1213,6 +1213,19 @@ fn set_codec<T: Into<VARIANT>>(api: &ICodecAPI, g: &windows::core::GUID, v: T) -
     unsafe { api.SetValue(g, &v).is_ok() }
 }
 
+/// An encoder setting, or what `--encode-test` replaces it with (FC_ENC="qs=50,lowlat=0").
+fn tune(name: &str, default: u32) -> u32 {
+    static T: std::sync::OnceLock<Vec<(String, u32)>> = std::sync::OnceLock::new();
+    let t = T.get_or_init(|| {
+        if !std::env::args().any(|a| a.starts_with("--encode-test=")) {
+            return Vec::new();
+        }
+        let v = std::env::var("FC_ENC").unwrap_or_default();
+        v.split(',').filter_map(|p| p.split_once('=')).filter_map(|(k, v)| Some((k.to_string(), v.parse().ok()?))).collect()
+    });
+    t.iter().find(|(k, _)| k == name).map_or(default, |x| x.1)
+}
+
 struct VideoEnc {
     mft: IMFTransform,
     events: IMFMediaEventGenerator,
@@ -1340,7 +1353,8 @@ impl VideoEnc {
             if attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0 {
                 attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
             }
-            let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+            let low_lat = tune("lowlat", 1);
+            let _ = attrs.SetUINT32(&MF_LOW_LATENCY, low_lat);
             let mut token = 0u32;
             let mut mgr = None;
             MFCreateDXGIDeviceManager(&mut token, &mut mgr)?;
@@ -1357,13 +1371,15 @@ impl VideoEnc {
                 Quality::Low => 15,
                 Quality::Balanced => 33,
                 Quality::High => 50,
-                Quality::Ultra => 65,
+                // (measured on NVENC, 1080p120: 65 gives the same PSNR as 50 but costs about 45% more encoder time)
+                Quality::Ultra => 50,
             };
             if px_rate > 560.0 {
                 qs = qs.min(15);
             } else if px_rate > 260.0 {
                 qs = qs.min(33);
             }
+            qs = tune("qs", qs);
             // the quality floor (like the old path's constant-quality target): easy scenes stop here
             // instead of spending the whole bitrate. When the user picked an explicit custom bitrate,
             // keep the floor low so a higher bitrate target isn't starved by the quality preset.
@@ -1377,6 +1393,8 @@ impl VideoEnc {
                     Quality::Ultra => 15,
                 }
             };
+            let min_qp = tune("minqp", min_qp);
+            let vbv = tune("vbv", 0);
             let apply = |c: &ICodecAPI| -> String {
                 let mut failed = Vec::new();
                 let mut chk = |name: &str, ok: bool| {
@@ -1391,7 +1409,10 @@ impl VideoEnc {
                 chk("rc", rc_ok);
                 chk("mean", set_codec(c, &CODECAPI_AVEncCommonMeanBitRate, bps));
                 chk("max", set_codec(c, &CODECAPI_AVEncCommonMaxBitRate, bps.saturating_add(bps / 2)));
-                chk("lowlat", set_codec(c, &CODECAPI_AVLowLatencyMode, true));
+                if vbv > 0 {
+                    chk("vbv", set_codec(c, &CODECAPI_AVEncCommonBufferSize, vbv));
+                }
+                chk("lowlat", set_codec(c, &CODECAPI_AVLowLatencyMode, low_lat != 0));
                 chk("bframes", set_codec(c, &CODECAPI_AVEncMPVDefaultBPictureCount, 0u32));
                 chk("gop", set_codec(c, &CODECAPI_AVEncMPVGOPSize, gop_frames(fps)));
                 chk("speed", set_codec(c, &CODECAPI_AVEncCommonQualityVsSpeed, qs));
@@ -1655,7 +1676,7 @@ impl AacEnc {
             o.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
             o.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, audio::RATE)?;
             o.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
-            o.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 20_000)?; // 160 kbps
+            o.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000)?; // 192 kbps
             o.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 1)?; // ADTS
             let _ = o.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29);
             mft.SetOutputType(0, &o, 0)?;
@@ -2340,4 +2361,100 @@ pub fn thread_cpu() -> Vec<(String, u64)> {
     }
     v.sort_by(|a, b| b.1.cmp(&a.1));
     v
+}
+
+/// Troubleshooting: `--encode-test=IN.nv12,W,H,FPS,KBPS,OUT.h264` runs raw frames through the very encoder
+/// setup the capture uses, as fast as it goes, so quality can be compared with the source (PSNR / VMAF).
+pub fn encode_test(spec: &str) -> std::result::Result<String, String> {
+    use std::io::Read;
+    let v: Vec<&str> = spec.split(',').collect();
+    if v.len() < 6 {
+        return Err("needs IN,W,H,FPS,KBPS,OUT".into());
+    }
+    let n = |i: usize| v[i].parse::<u32>().map_err(|e| e.to_string());
+    let (w, h, fps, kbps) = (n(1)?, n(2)?, n(3)?, n(4)?);
+    com_init();
+    mf_start();
+    let mut inp = std::io::BufReader::new(std::fs::File::open(v[0]).map_err(|e| e.to_string())?);
+    let a = adapters().into_iter().find(|a| !hw_encoders(a).is_empty()).ok_or("no encoder")?;
+    let gpu = make_gpu(&a).map_err(|e| e.to_string())?;
+    let act = hw_encoders(&a).into_iter().next().ok_or("no encoder")?;
+    let enc = VideoEnc::new(&act, &gpu, w, h, fps, kbps, crate::settings::Quality::Ultra, true).map_err(|e| e.to_string())?;
+    let mut run = || -> windows::core::Result<(u32, f64, Vec<u8>)> {
+        unsafe {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
+                ..Default::default()
+            };
+            let mut ring = Vec::new();
+            for _ in 0..40 {
+                let mut t = None;
+                gpu.device.CreateTexture2D(&desc, None, Some(&mut t))?;
+                ring.push(t.unwrap());
+            }
+            let mut raw = vec![0u8; (w * h * 3 / 2) as usize];
+            let (mut fed, mut got, mut bytes) = (0i64, 0u32, Vec::new());
+            let dur = 10_000_000 / fps as i64;
+            let t0 = Instant::now();
+            let mut busy = 0.0;
+            loop {
+                let ev = enc.events.GetEvent(MF_EVENT_FLAG_NONE)?;
+                let ty = ev.GetType()? as i32;
+                if ty == METransformNeedInput.0 {
+                    let r0 = Instant::now();
+                    let more = inp.read_exact(&mut raw).is_ok();
+                    busy += r0.elapsed().as_secs_f64();
+                    if !more {
+                        enc.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
+                        enc.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
+                        continue;
+                    }
+                    let tex = &ring[fed as usize % ring.len()];
+                    gpu.ctx.UpdateSubresource(tex, 0, None, raw.as_ptr() as _, w, 0);
+                    let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, tex, 0, false)?;
+                    if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
+                        let _ = buf.SetCurrentLength(b2.GetContiguousLength()?);
+                    }
+                    let s = MFCreateSample()?;
+                    s.AddBuffer(&buf)?;
+                    s.SetSampleTime(fed * dur)?;
+                    s.SetSampleDuration(dur)?;
+                    enc.mft.ProcessInput(0, &s, 0)?;
+                    fed += 1;
+                } else if ty == METransformHaveOutput.0 {
+                    let mut out = MFT_OUTPUT_DATA_BUFFER::default();
+                    let mut st = 0;
+                    let r = enc.mft.ProcessOutput(0, std::slice::from_mut(&mut out), &mut st);
+                    let sample = std::mem::ManuallyDrop::take(&mut out.pSample);
+                    if let (Ok(()), Some(s)) = (r, sample) {
+                        let b = s.ConvertToContiguousBuffer()?;
+                        let (mut p, mut l) = (std::ptr::null_mut(), 0u32);
+                        b.Lock(&mut p, None, Some(&mut l))?;
+                        let d = std::slice::from_raw_parts(p, l as usize);
+                        if got == 0 && !has_sps(d) {
+                            bytes.extend_from_slice(&enc.seq_header);
+                        }
+                        bytes.extend_from_slice(d);
+                        let _ = b.Unlock();
+                        got += 1;
+                    }
+                } else if ty == METransformDrainComplete.0 {
+                    break;
+                } else if ty == MEError.0 {
+                    ev.GetStatus()?.ok()?;
+                }
+            }
+            Ok((got, t0.elapsed().as_secs_f64() - busy, bytes))
+        }
+    };
+    let (got, secs, bytes) = run().map_err(|e| e.to_string())?;
+    std::fs::write(v[5], &bytes).map_err(|e| e.to_string())?;
+    Ok(format!("{got} frames, {:.0} fps, {:.1} Mb/s", got as f64 / secs, bytes.len() as f64 * 8.0 / 1e6 / (got.max(1) as f64 / fps as f64)))
 }

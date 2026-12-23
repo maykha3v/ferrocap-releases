@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 320" width="860" height="320" font-family="Segoe UI, Helvetica, Arial, sans-serif">
 <style>.t{fill:#8b8f98}.g{stroke:#8b8f98;stroke-opacity:.18}.h{fill:#8b8f98;font-weight:600}</style>
 <text x="56" y="26" class="h" font-size="15">Ferrocap downloads</text>
-<text x="56" y="46" class="t" font-size="12">Updated 2026-12-22 · total 391 downloads · 120 first launches</text>
+<text x="56" y="46" class="t" font-size="12">Updated 2026-12-23 · total 399 downloads · 121 first launches</text>
 <rect x="566" y="18" width="12" height="3" rx="1.5" fill="#ff6a1a"/>
 <text x="584" y="24" class="t" font-size="12">Downloads</text>
 <rect x="676" y="18" width="12" height="3" rx="1.5" fill="#4ea1ff"/>
@@ -17,15 +17,15 @@
 <line x1="56" x2="836" y1="64.0" y2="64.0" class="g"/>
 <text x="48" y="68.0" class="t" font-size="11" text-anchor="end">400</text>
 <text x="56.0" y="302" class="t" font-size="11" text-anchor="middle">11-19</text>
-<text x="221.5" y="302" class="t" font-size="11" text-anchor="middle">11-26</text>
-<text x="363.3" y="302" class="t" font-size="11" text-anchor="middle">12-02</text>
-<text x="528.7" y="302" class="t" font-size="11" text-anchor="middle">12-09</text>
-<text x="670.5" y="302" class="t" font-size="11" text-anchor="middle">12-15</text>
-<text x="836.0" y="302" class="t" font-size="11" text-anchor="middle">12-22</text>
+<text x="216.6" y="302" class="t" font-size="11" text-anchor="middle">11-26</text>
+<text x="377.2" y="302" class="t" font-size="11" text-anchor="middle">12-03</text>
+<text x="514.8" y="302" class="t" font-size="11" text-anchor="middle">12-09</text>
+<text x="675.4" y="302" class="t" font-size="11" text-anchor="middle">12-16</text>
+<text x="836.0" y="302" class="t" font-size="11" text-anchor="middle">12-23</text>
 <defs><linearGradient id="a" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ff6a1a" stop-opacity=".28"/><stop offset="1" stop-color="#ff6a1a" stop-opacity="0"/></linearGradient></defs>
-<path d="M56.0,272.3 L79.6,255.3 L103.3,233.1 L126.9,219.8 L150.5,202.3 L174.2,196.0 L197.8,194.9 L221.5,183.2 L245.1,181.1 L268.7,167.9 L292.4,163.1 L316.0,153.0 L339.6,146.2 L363.3,135.6 L386.9,130.8 L410.5,123.4 L434.2,120.7 L457.8,112.2 L481.5,99.5 L505.1,93.2 L528.7,91.6 L552.4,91.6 L576.0,84.1 L599.6,83.1 L623.3,81.0 L646.9,81.0 L670.5,80.4 L694.2,79.9 L717.8,79.9 L741.5,79.4 L765.1,73.5 L788.7,70.4 L812.4,69.3 L836.0,68.8 L836.0,276.0 L56.0,276.0 Z" fill="url(#a)"/>
-<path d="M56.0,274.9 L79.6,269.1 L103.3,249.5 L126.9,246.3 L150.5,244.7 L174.2,244.2 L197.8,244.2 L221.5,243.1 L245.1,242.6 L268.7,234.7 L292.4,234.7 L316.0,234.1 L339.6,233.6 L363.3,230.9 L386.9,228.8 L410.5,219.8 L434.2,219.3 L457.8,219.3 L481.5,219.3 L505.1,218.8 L528.7,218.2 L552.4,218.2 L576.0,216.1 L599.6,215.6 L623.3,215.1 L646.9,214.5 L670.5,213.5 L694.2,213.5 L717.8,213.5 L741.5,212.9 L765.1,212.9 L788.7,212.9 L812.4,212.4 L836.0,212.4" fill="none" stroke="#4ea1ff" stroke-width="2" stroke-linejoin="round"/>
-<path d="M56.0,272.3 L79.6,255.3 L103.3,233.1 L126.9,219.8 L150.5,202.3 L174.2,196.0 L197.8,194.9 L221.5,183.2 L245.1,181.1 L268.7,167.9 L292.4,163.1 L316.0,153.0 L339.6,146.2 L363.3,135.6 L386.9,130.8 L410.5,123.4 L434.2,120.7 L457.8,112.2 L481.5,99.5 L505.1,93.2 L528.7,91.6 L552.4,91.6 L576.0,84.1 L599.6,83.1 L623.3,81.0 L646.9,81.0 L670.5,80.4 L694.2,79.9 L717.8,79.9 L741.5,79.4 L765.1,73.5 L788.7,70.4 L812.4,69.3 L836.0,68.8" fill="none" stroke="#ff6a1a" stroke-width="2.5" stroke-linejoin="round"/>
-<circle cx="836.0" cy="212.4" r="4" fill="#4ea1ff"/>
-<circle cx="836.0" cy="68.8" r="4" fill="#ff6a1a"/>
+<path d="M56.0,272.3 L78.9,255.3 L101.9,233.1 L124.8,219.8 L147.8,202.3 L170.7,196.0 L193.6,194.9 L216.6,183.2 L239.5,181.1 L262.5,167.9 L285.4,163.1 L308.4,153.0 L331.3,146.2 L354.2,135.6 L377.2,130.8 L400.1,123.4 L423.1,120.7 L446.0,112.2 L468.9,99.5 L491.9,93.2 L514.8,91.6 L537.8,91.6 L560.7,84.1 L583.6,83.1 L606.6,81.0 L629.5,81.0 L652.5,80.4 L675.4,79.9 L698.4,79.9 L721.3,79.4 L744.2,73.5 L767.2,70.4 L790.1,69.3 L813.1,68.8 L836.0,64.5 L836.0,276.0 L56.0,276.0 Z" fill="url(#a)"/>
+<path d="M56.0,274.9 L78.9,269.1 L101.9,249.5 L124.8,246.3 L147.8,244.7 L170.7,244.2 L193.6,244.2 L216.6,243.1 L239.5,242.6 L262.5,234.7 L285.4,234.7 L308.4,234.1 L331.3,233.6 L354.2,230.9 L377.2,228.8 L400.1,219.8 L423.1,219.3 L446.0,219.3 L468.9,219.3 L491.9,218.8 L514.8,218.2 L537.8,218.2 L560.7,216.1 L583.6,215.6 L606.6,215.1 L629.5,214.5 L652.5,213.5 L675.4,213.5 L698.4,213.5 L721.3,212.9 L744.2,212.9 L767.2,212.9 L790.1,212.4 L813.1,212.4 L836.0,211.9" fill="none" stroke="#4ea1ff" stroke-width="2" stroke-linejoin="round"/>
+<path d="M56.0,272.3 L78.9,255.3 L101.9,233.1 L124.8,219.8 L147.8,202.3 L170.7,196.0 L193.6,194.9 L216.6,183.2 L239.5,181.1 L262.5,167.9 L285.4,163.1 L308.4,153.0 L331.3,146.2 L354.2,135.6 L377.2,130.8 L400.1,123.4 L423.1,120.7 L446.0,112.2 L468.9,99.5 L491.9,93.2 L514.8,91.6 L537.8,91.6 L560.7,84.1 L583.6,83.1 L606.6,81.0 L629.5,81.0 L652.5,80.4 L675.4,79.9 L698.4,79.9 L721.3,79.4 L744.2,73.5 L767.2,70.4 L790.1,69.3 L813.1,68.8 L836.0,64.5" fill="none" stroke="#ff6a1a" stroke-width="2.5" stroke-linejoin="round"/>
+<circle cx="836.0" cy="211.9" r="4" fill="#4ea1ff"/>
+<circle cx="836.0" cy="64.5" r="4" fill="#ff6a1a"/>
 </svg>

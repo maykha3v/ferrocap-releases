@@ -1336,42 +1336,82 @@ mod sys {
         found
     }
 
-    /// Download + unpack the capture engine (FFmpeg) from Ferrocap's GitHub release.
-    /// Uses curl.exe and tar.exe, which ship with Windows 10/11. `progress` gets bytes so far.
-    pub fn download_engine(progress: impl Fn(u64)) -> Result<PathBuf, String> {
+    /// Download + unpack FFmpeg from Ferrocap's GitHub release.
+    /// Uses curl.exe and tar.exe, which ship with Windows 10/11. `progress` gets the bytes so far and in all
+    /// (0 = not known yet); once both are the same, it's being unpacked. The error is for the user to read.
+    pub fn download_engine(progress: impl Fn(u64, u64)) -> Result<PathBuf, String> {
+        const ROOM: &str = "Is the disk full? This needs about 320 MB for a moment.";
         let dir = engine_dir();
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let zip = dir.join("engine.zip.part");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Can't write to {}: {e}", dir.display()))?;
+        let (zip, head) = (dir.join("engine.zip.part"), dir.join("engine.head.part"));
         let _ = std::fs::remove_file(&zip);
+        let _ = std::fs::remove_file(&head);
         let mut c = quiet("curl.exe")
-            .args(["-L", "--fail", "--silent", "--retry", "3", "-o"])
+            // a connection that has gone silent counts as broken after half a minute, or this would wait
+            // forever. No --retry: the caller tries again, and says so
+            .args(["-L", "--fail", "--silent", "--connect-timeout", "15", "--speed-limit", "1000", "--speed-time", "30", "-D"])
+            .arg(&head)
+            .arg("-o")
             .arg(&zip)
             .arg(crate::release::ENGINE_URL)
             .spawn()
-            .map_err(|e| format!("curl: {e}"))?;
+            .map_err(|e| format!("Windows couldn't start curl.exe: {e}"))?;
         adopt_child(&c);
-        loop {
+        let mut total = 0;
+        let st = loop {
             match c.try_wait() {
-                Ok(Some(st)) => {
-                    if !st.success() {
-                        return Err("Couldn't download the capture engine. Check your internet connection.".into());
-                    }
-                    break;
-                }
+                Ok(Some(st)) => break st,
                 Ok(None) => {
-                    progress(std::fs::metadata(&zip).map(|m| m.len()).unwrap_or(0));
+                    if total == 0 {
+                        total = std::fs::read_to_string(&head).map_or(0, |h| body_size(&h));
+                    }
+                    // (short of the end: that means unpacking)
+                    let done = std::fs::metadata(&zip).map_or(0, |m| m.len());
+                    progress(if total > 0 { done.min(total - 1) } else { done }, total);
                     std::thread::sleep(std::time::Duration::from_millis(250));
                 }
                 Err(e) => return Err(e.to_string()),
             }
+        };
+        let _ = std::fs::remove_file(&head);
+        if !st.success() {
+            let _ = std::fs::remove_file(&zip);
+            log::warn!("FFmpeg download: curl stopped with {:?}", st.code());
+            return Err(match st.code() {
+                // not found, no answer, too slow, cut off
+                Some(5..=7 | 18 | 28 | 52 | 55 | 56) => "Check your internet connection.".into(),
+                Some(23) => ROOM.into(),
+                Some(35 | 60 | 77) => "The secure connection to GitHub failed. Check this PC's date and time, or your antivirus.".into(),
+                Some(22) => "GitHub isn't handing out the file right now.".into(),
+                other => format!("The download stopped (curl error {}).", other.unwrap_or(-1)),
+            });
         }
-        let ok = quiet("tar.exe").arg("-xf").arg(&zip).arg("-C").arg(&dir).status().map(|s| s.success()).unwrap_or(false);
+        let size = std::fs::metadata(&zip).map_or(1, |m| m.len().max(1));
+        progress(size, size);
+        // unpacked next door and moved over in one go: half an ffmpeg.exe (power cut, full disk) would be
+        // taken for a whole one from then on
+        let (exe, part) = (dir.join("ffmpeg.exe"), dir.join("unpack.part"));
+        let _ = std::fs::remove_dir_all(&part);
+        let _ = std::fs::create_dir_all(&part);
+        let ok = quiet("tar.exe").arg("-xf").arg(&zip).arg("-C").arg(&part).status().is_ok_and(|s| s.success());
+        // (a virus scanner may still be looking at the new file)
+        let ok = ok && (0..30).any(|i| {
+            std::thread::sleep(std::time::Duration::from_millis(if i == 0 { 0 } else { 100 }));
+            std::fs::rename(part.join("ffmpeg.exe"), &exe).is_ok()
+        });
         let _ = std::fs::remove_file(&zip);
-        let exe = dir.join("ffmpeg.exe");
-        if !ok || !exe.exists() {
-            return Err("The capture engine download was damaged. Retrying…".into());
+        let _ = std::fs::remove_dir_all(&part);
+        if !ok {
+            log::warn!("FFmpeg download: unpacking failed");
+            return Err(format!("Unpacking it failed. {ROOM}"));
         }
         Ok(exe)
+    }
+
+    /// The size of the file itself, from the headers of a download that was redirected to it.
+    fn body_size(headers: &str) -> u64 {
+        let sizes = headers.lines().filter_map(|l| l.split_once(':')).filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"));
+        sizes.filter_map(|(_, v)| v.trim().parse().ok()).filter(|n| *n > 1_000_000).last().unwrap_or(0)
     }
 
     // ---------------------------------------------------------------- job object
@@ -3766,6 +3806,9 @@ mod engine {
     #[derive(Clone, Debug, PartialEq)]
     pub enum State {
         Starting,
+        /// First start, FFmpeg isn't there yet: bytes so far, bytes in all (0 = not known yet, the same =
+        /// being unpacked), and why the last try failed.
+        Setup { done: u64, total: u64, trouble: Option<String> },
         Recording,
         Paused,
         WaitingForGame,
@@ -4401,6 +4444,7 @@ mod engine {
 
         fn supervise(self: Arc<Self>) {
             let mut failures = 0u32;
+            let mut trouble: Option<String> = None;
             let mut prev_gen = u64::MAX;
             loop {
                 if self.shutting_down.load(Ordering::SeqCst) {
@@ -4441,19 +4485,19 @@ mod engine {
                     self.wait_gen(gen_, u64::MAX);
                     continue;
                 }
-                self.set_state(State::Starting);
                 let Some(ffmpeg) = sys::ffmpeg_path() else {
-                    // first launch: fetch the capture engine (one time, about 88 MB)
-                    self.set_state(State::Error("Downloading the capture engine (one time)…".into()));
-                    let r = sys::download_engine(|b| {
-                        self.set_state(State::Error(format!("Downloading the capture engine (one time)… {:.0} MB", b as f64 / 1e6)));
-                    });
-                    if let Err(e) = r {
-                        self.set_state(State::Error(e));
+                    // first launch: fetch FFmpeg (one time, about 88 MB). Why the last try failed stays on
+                    // show until the next one gets somewhere
+                    let show = |done, total, trouble: &Option<String>| self.set_state(State::Setup { done, total, trouble: trouble.clone() });
+                    show(0, 0, &trouble);
+                    trouble = sys::download_engine(|done, total| show(done, total, if done > 0 { &None } else { &trouble })).err();
+                    if trouble.is_some() {
+                        show(0, 0, &trouble);
                         self.wait_gen(gen_, 10_000);
                     }
                     continue;
                 };
+                self.set_state(State::Starting);
                 // A saved "libx264" from an older version (or a failed probe) is never trusted across launches:
                 // look for a hardware encoder again each time Ferrocap starts.
                 let failed_list = FAILED_ENCODERS.lock().unwrap().clone();
@@ -5064,7 +5108,8 @@ mod engine {
                 }
             }
             let Some(data) = data else {
-                return Saved::Err("Nothing buffered yet".into());
+                let setup = matches!(*self.state.lock().unwrap(), State::Setup { .. });
+                return Saved::Err(if setup { "Still downloading FFmpeg" } else { "Nothing buffered yet" }.into());
             };
             if std::env::var("FERROCAP_DUMP").is_ok() {
                 if let Ok(mut f) = std::fs::File::create(std::env::temp_dir().join("fc_snapshot.ts")) {
@@ -12174,10 +12219,7 @@ mod ui {
             if self.page != Page::Live {
                 let (txt, col) = match &stats.state {
                     State::Recording => (format!("{} buffered", fmt_mmss(stats.held_secs.min(self.core.settings().buffer_secs as f32))), p.good),
-                    other => {
-                        let (t, c) = state_label(other, &p);
-                        (t.to_string(), c)
-                    }
+                    other => state_label(other, &p),
                 };
                 let g = pt.layout_no_wrap(txt, body(12.5), p.muted);
                 let sr = Rect::from_min_size(pos2(left_end, cy - 14.0), vec2(g.size().x + 32.0, 28.0));
@@ -12551,82 +12593,89 @@ mod ui {
             // the block sits in the middle of the hero's height
             let mut y = hero.center().y - 135.0;
             let game = procs::state().lock().unwrap().game.clone();
-            let (state, col) = state_label(&stats.state, &p);
-            pt.circle_filled(pos2(x + 4.0, y + 8.0), 4.0, col);
             // FC_SHOTS_GAME (page renders for the website, which record a desktop standing still): name the
             // demo game, and show the memory a real game needs at these settings
             let demo = crate::shots_dir().and_then(|_| std::env::var("FC_SHOTS_GAME").ok());
-            let what = match &game {
-                _ if demo.is_some() => format!("{state}: {}", demo.as_deref().unwrap_or_default()),
-                Some(g) => format!("{state}: {}", g.name),
-                None if matches!(stats.state, State::Recording) => "Capturing your screen".into(),
-                None => state.to_string(),
-            };
-            pt.text(pos2(x + 17.0, y + 8.0), Align2::LEFT_CENTER, truncate(ui, &what, &body(14.0), w - 20.0), body(14.0), p.muted);
-            y += 26.0;
-            let held = stats.held_secs.min(s.buffer_secs as f32);
-            let ink = if s.paused { p.dim } else { p.text };
-            let num = pt.layout_no_wrap(fmt_mmss(held), display(68.0), ink);
-            let nw = num.size().x;
-            pt.galley(pos2(x - 3.0, y), num, ink);
-            pt.text(pos2(x + nw + 10.0, y + 60.0), Align2::LEFT_BOTTOM, format!("of the last {}", secs_long(s.buffer_secs)), body(14.0), p.muted);
-            y += 86.0;
-            let bar = Rect::from_min_size(pos2(x, y), vec2(w, 6.0));
-            pt.rect_filled(bar, CornerRadius::same(3), p.panel3);
-            let f = (held / s.buffer_secs.max(1) as f32).clamp(0.0, 1.0);
-            if f > 0.0 {
-                let fill = Rect::from_min_size(bar.min, vec2((bar.width() * f).max(6.0), bar.height()));
-                pt.rect_filled(fill, CornerRadius::same(3), if s.paused { p.dim } else { p.accent });
-            }
-            y += 26.0;
-            // save, pause
-            let save = Rect::from_min_size(pos2(x, y), vec2(w - 58.0, 48.0));
-            let resp = ui.interact(save, ui.scope_id().with("hero-save"), Sense::click());
-            let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
-            let fill = if resp.is_pointer_button_down_on() { mix(p.accent, Color32::BLACK, 0.18) } else { mix(p.accent, p.hot, h * 0.35) };
-            pt.rect_filled(save, CornerRadius::same(10), fill);
-            pt.text(save.left_center() + vec2(20.0, 0.0), Align2::LEFT_CENTER, "Save clip", semibold(16.0), on(fill));
-            pt.text(save.right_center() - vec2(20.0, 0.0), Align2::RIGHT_CENTER, s.clip_key.label(), semibold(13.5), alpha(on(fill), 0.7));
-            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                self.core.save_clip();
-            }
-            let pr = Rect::from_min_size(pos2(save.right() + 10.0, y), vec2(48.0, 48.0));
-            let resp = ui.interact(pr, ui.scope_id().with("hero-pause"), Sense::click());
-            pt.rect_filled(pr, CornerRadius::same(10), if resp.hovered() { mix(p.panel3, p.text, 0.08) } else { p.panel3 });
-            draw_icon(&pt, if s.paused { Icon::Play } else { Icon::Pause }, pr.center(), p.text, 0.8);
-            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if s.paused { "Resume the replay buffer" } else { "Pause the replay buffer" }).clicked() {
-                self.core.toggle_pause();
-            }
-            y += 64.0;
-            // the usual lengths; one set to something else in Settings takes the nearest one's place
-            let mut steps = [15u32, 30, 60, 120, 300];
-            if !steps.contains(&s.buffer_secs) {
-                let i = (0..steps.len()).min_by_key(|i| steps[*i].abs_diff(s.buffer_secs)).unwrap_or(0);
-                steps[i] = s.buffer_secs;
-            }
-            let labels = steps.map(secs_short);
-            let opts: Vec<(u32, &str)> = steps.iter().zip(&labels).map(|(v, l)| (*v, l.as_str())).collect();
-            let mut len = s.buffer_secs;
-            ui.scope_builder(UiBuilder::new().max_rect(Rect::from_min_size(pos2(x, y), vec2(w, 36.0))), |ui| {
-                if segmented(ui, &mut len, &opts, (w - 6.0) / opts.len() as f32) {
-                    let mut ns = s.clone();
-                    ns.buffer_secs = len;
-                    self.core.apply(ns);
+            let setup = if let State::Setup { done, total, trouble } = &stats.state { Some(((*done, *total), trouble.as_deref())) } else { None };
+            if let Some((size, trouble)) = setup {
+                setup_block(&pt, x, y, w, size, trouble);
+            } else {
+                let (state, col) = state_label(&stats.state, &p);
+                pt.circle_filled(pos2(x + 4.0, y + 8.0), 4.0, col);
+                let what = match &game {
+                    _ if demo.is_some() => format!("{state}: {}", demo.as_deref().unwrap_or_default()),
+                    Some(g) => format!("{state}: {}", g.name),
+                    None if matches!(stats.state, State::Recording) => "Capturing your screen".into(),
+                    None => state,
+                };
+                pt.text(pos2(x + 17.0, y + 8.0), Align2::LEFT_CENTER, truncate(ui, &what, &body(14.0), w - 20.0), body(14.0), p.muted);
+                y += 26.0;
+                let held = stats.held_secs.min(s.buffer_secs as f32);
+                let ink = if s.paused { p.dim } else { p.text };
+                let num = pt.layout_no_wrap(fmt_mmss(held), display(68.0), ink);
+                let nw = num.size().x;
+                pt.galley(pos2(x - 3.0, y), num, ink);
+                pt.text(pos2(x + nw + 10.0, y + 60.0), Align2::LEFT_BOTTOM, format!("of the last {}", secs_long(s.buffer_secs)), body(14.0), p.muted);
+                y += 86.0;
+                let bar = Rect::from_min_size(pos2(x, y), vec2(w, 6.0));
+                pt.rect_filled(bar, CornerRadius::same(3), p.panel3);
+                let f = (held / s.buffer_secs.max(1) as f32).clamp(0.0, 1.0);
+                if f > 0.0 {
+                    let fill = Rect::from_min_size(bar.min, vec2((bar.width() * f).max(6.0), bar.height()));
+                    pt.rect_filled(fill, CornerRadius::same(3), if s.paused { p.dim } else { p.accent });
                 }
-            });
+                y += 26.0;
+                // save, pause
+                let save = Rect::from_min_size(pos2(x, y), vec2(w - 58.0, 48.0));
+                let resp = ui.interact(save, ui.scope_id().with("hero-save"), Sense::click());
+                let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+                let fill = if resp.is_pointer_button_down_on() { mix(p.accent, Color32::BLACK, 0.18) } else { mix(p.accent, p.hot, h * 0.35) };
+                pt.rect_filled(save, CornerRadius::same(10), fill);
+                pt.text(save.left_center() + vec2(20.0, 0.0), Align2::LEFT_CENTER, "Save clip", semibold(16.0), on(fill));
+                pt.text(save.right_center() - vec2(20.0, 0.0), Align2::RIGHT_CENTER, s.clip_key.label(), semibold(13.5), alpha(on(fill), 0.7));
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.core.save_clip();
+                }
+                let pr = Rect::from_min_size(pos2(save.right() + 10.0, y), vec2(48.0, 48.0));
+                let resp = ui.interact(pr, ui.scope_id().with("hero-pause"), Sense::click());
+                pt.rect_filled(pr, CornerRadius::same(10), if resp.hovered() { mix(p.panel3, p.text, 0.08) } else { p.panel3 });
+                draw_icon(&pt, if s.paused { Icon::Play } else { Icon::Pause }, pr.center(), p.text, 0.8);
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if s.paused { "Resume the replay buffer" } else { "Pause the replay buffer" }).clicked() {
+                    self.core.toggle_pause();
+                }
+                y += 64.0;
+                // the usual lengths; one set to something else in Settings takes the nearest one's place
+                let mut steps = [15u32, 30, 60, 120, 300];
+                if !steps.contains(&s.buffer_secs) {
+                    let i = (0..steps.len()).min_by_key(|i| steps[*i].abs_diff(s.buffer_secs)).unwrap_or(0);
+                    steps[i] = s.buffer_secs;
+                }
+                let labels = steps.map(secs_short);
+                let opts: Vec<(u32, &str)> = steps.iter().zip(&labels).map(|(v, l)| (*v, l.as_str())).collect();
+                let mut len = s.buffer_secs;
+                ui.scope_builder(UiBuilder::new().max_rect(Rect::from_min_size(pos2(x, y), vec2(w, 36.0))), |ui| {
+                    if segmented(ui, &mut len, &opts, (w - 6.0) / opts.len() as f32) {
+                        let mut ns = s.clone();
+                        ns.buffer_secs = len;
+                        self.core.apply(ns);
+                    }
+                });
+            }
 
             // ---------------- one quiet line: how it's captured, and what is being heard
             let line = Rect::from_min_size(pos2(main.left(), hero.bottom() + 8.0), vec2(main.width(), 24.0));
             let quality = if s.bitrate_mbps > 0 { format!("{} Mb/s", s.bitrate_mbps) } else { format!("{} quality", s.quality.name()) };
             let fps = if stats.info.fps > 0 { stats.info.fps } else { s.fps };
             let kept = if demo.is_some() { s.buffer_bytes(1920, 1080) } else { stats.bytes };
-            pt.text(
-                line.left_center() + vec2(2.0, 0.0),
-                Align2::LEFT_CENTER,
-                format!("{fps} fps, {quality}, {}. {} of video in memory, {:.1}% CPU.", encoder_label(&stats.info.encoder), sys::human_bytes(kept), self.cpu.pct),
-                body(12.5),
-                p.dim,
-            );
+            if setup.is_none() {
+                pt.text(
+                    line.left_center() + vec2(2.0, 0.0),
+                    Align2::LEFT_CENTER,
+                    format!("{fps} fps, {quality}, {}. {} of video in memory, {:.1}% CPU.", encoder_label(&stats.info.encoder), sys::human_bytes(kept), self.cpu.pct),
+                    body(12.5),
+                    p.dim,
+                );
+            }
             let mut x = line.right();
             for (k, l) in stats.info.levels.iter().enumerate().rev() {
                 let v = self.levels.get(k).copied().unwrap_or(0.0).max(0.0);
@@ -15024,14 +15073,53 @@ mod ui {
         }
     }
 
-    fn state_label(st: &State, p: &Pal) -> (&'static str, Color32) {
-        match st {
+    fn state_label(st: &State, p: &Pal) -> (String, Color32) {
+        let (t, c) = match st {
             State::Recording => ("Capturing", p.good),
             State::Paused => ("Paused", p.dim),
             State::WaitingForGame => ("Waiting for a game", p.accent2),
             State::Error(_) => ("Restarting", p.warn),
-            _ => ("Starting", p.accent2),
+            State::Setup { trouble: Some(_), .. } => ("Couldn't download FFmpeg", p.warn),
+            State::Setup { total: 0, .. } => ("Downloading FFmpeg", p.accent2),
+            State::Setup { done, total, .. } if done >= total => ("Unpacking FFmpeg", p.accent2),
+            State::Setup { done, total, .. } => return (format!("Downloading FFmpeg, {}%", done * 100 / total), p.accent2),
+            State::Starting => ("Starting", p.accent2),
+        };
+        (t.to_string(), c)
+    }
+
+    /// First start: what is being downloaded and how far it is, where the buffer and its buttons go.
+    fn setup_block(pt: &egui::Painter, x: f32, mut y: f32, w: f32, (done, total): (u64, u64), trouble: Option<&str>) {
+        let p = pal();
+        let (head, col) = if trouble.is_some() { ("Couldn't download FFmpeg", p.warn) } else { ("Getting ready", p.accent2) };
+        pt.circle_filled(pos2(x + 4.0, y + 8.0), 4.0, col);
+        pt.text(pos2(x + 17.0, y + 8.0), Align2::LEFT_CENTER, head, body(14.0), p.muted);
+        y += 26.0;
+        let f = if total > 0 { (done as f32 / total as f32).min(1.0) } else { 0.0 };
+        // (a size that isn't known: just what has arrived)
+        let big = if total == 0 && done > 0 { sys::human_bytes(done) } else { format!("{}%", (f * 100.0) as u32) };
+        let num = pt.layout_no_wrap(big, display(68.0), p.text);
+        let nw = num.size().x;
+        pt.galley(pos2(x - 3.0, y), num, p.text);
+        if total > 0 {
+            pt.text(pos2(x + nw + 10.0, y + 60.0), Align2::LEFT_BOTTOM, format!("of {}", sys::human_bytes(total)), body(14.0), p.muted);
         }
+        y += 86.0;
+        let bar = Rect::from_min_size(pos2(x, y), vec2(w, 6.0));
+        pt.rect_filled(bar, CornerRadius::same(3), p.panel3);
+        if f > 0.0 {
+            pt.rect_filled(Rect::from_min_size(bar.min, vec2((w * f).max(6.0), 6.0)), CornerRadius::same(3), p.accent);
+        }
+        y += 28.0;
+        let (what, then) = match trouble {
+            Some(why) => (why, "Ferrocap tries again every 10 seconds."),
+            None if total > 0 && done >= total => ("Unpacking FFmpeg, the part that edits clips.", "Recording starts by itself in a moment."),
+            None => ("Downloading FFmpeg, the part that edits clips.", "This happens once. Recording starts by itself right after."),
+        };
+        let g = pt.layout(what.to_string(), body(14.5), p.text, w);
+        let h = g.size().y;
+        pt.galley(pos2(x, y), g, p.text);
+        pt.galley(pos2(x, y + h + 6.0), pt.layout(then.to_string(), body(13.5), p.muted, w), p.muted);
     }
 
     /// Days since 1970 in local time, for grouping clips by day.

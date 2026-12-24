@@ -62,13 +62,13 @@ fn log_line(s: &str) {
     }
 }
 
-fn com_init() {
+pub fn com_init() {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
 }
 
-fn mf_start() {
+pub fn mf_start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| unsafe {
         com_init();
@@ -88,10 +88,10 @@ fn mf_start() {
 use mf::{MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFStartup, MFTEnum2, MFTEnumEx};
 
 #[allow(non_snake_case)]
-mod mf {
+pub mod mf {
     use std::ffi::c_void;
     use std::sync::OnceLock;
-    use windows::Win32::Media::MediaFoundation::{IMFActivate, IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, MFT_ENUM_FLAG, MFT_REGISTER_TYPE_INFO};
+    use windows::Win32::Media::MediaFoundation::{IMFActivate, IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReader, MFT_ENUM_FLAG, MFT_REGISTER_TYPE_INFO};
     use windows::core::{GUID, HRESULT, Interface, Result};
 
     #[link(name = "kernel32")]
@@ -182,6 +182,30 @@ mod mf {
         unsafe {
             f(&mut r).ok()?;
             Ok(IMFSample::from_raw(r))
+        }
+    }
+
+    /// Opens a video file for reading (mfreadwrite.dll, loaded the same way and for the same reason).
+    pub unsafe fn MFCreateSourceReaderFromURL(path: &std::path::Path, attrs: &IMFAttributes) -> Result<IMFSourceReader> {
+        use std::os::windows::ffi::OsStrExt;
+        static M: OnceLock<usize> = OnceLock::new();
+        let m = *M.get_or_init(|| {
+            let name: Vec<u16> = "mfreadwrite.dll\0".encode_utf16().collect();
+            unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), 0x800) as usize }
+        });
+        if m == 0 {
+            return Err(missing());
+        }
+        let p = unsafe { GetProcAddress(m as *mut c_void, c"MFCreateSourceReaderFromURL".as_ptr() as _) };
+        if p.is_null() {
+            return Err(missing());
+        }
+        let f: unsafe extern "system" fn(*const u16, *mut c_void, Pp) -> HRESULT = unsafe { std::mem::transmute(p) };
+        let url: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut r = std::ptr::null_mut();
+        unsafe {
+            f(url.as_ptr(), attrs.as_raw(), &mut r).ok()?;
+            Ok(IMFSourceReader::from_raw(r))
         }
     }
 
@@ -579,7 +603,7 @@ fn adapters() -> Vec<IDXGIAdapter1> {
 }
 
 /// The adapter that drives the monitor containing (x, y), first; then the others (discrete GPUs first).
-fn adapters_for_point(x: i32, y: i32) -> Vec<IDXGIAdapter1> {
+pub fn adapters_for_point(x: i32, y: i32) -> Vec<IDXGIAdapter1> {
     let mut all = adapters();
     let pos = all.iter().position(|a| unsafe {
         let mut j = 0;
@@ -655,9 +679,9 @@ fn hw_encoders(a: &IDXGIAdapter1) -> Vec<IMFActivate> {
     out
 }
 
-struct Gpu {
-    device: ID3D11Device,
-    ctx: ID3D11DeviceContext,
+pub struct Gpu {
+    pub device: ID3D11Device,
+    pub ctx: ID3D11DeviceContext,
     vdev: ID3D11VideoDevice,
     vctx: ID3D11VideoContext,
     winrt: IDirect3DDevice,
@@ -667,7 +691,7 @@ struct Gpu {
 unsafe impl Send for Gpu {}
 unsafe impl Sync for Gpu {}
 
-fn make_gpu(a: &IDXGIAdapter1) -> windows::core::Result<Gpu> {
+pub fn make_gpu(a: &IDXGIAdapter1) -> windows::core::Result<Gpu> {
     unsafe {
         let mut device = None;
         let mut ctx = None;
@@ -1800,6 +1824,14 @@ impl Track {
     }
 }
 
+/// The mic and the game together can go over full volume. Cut off there, it crackles; this bends the
+/// loudest part (above about -2.5 dB) smoothly towards full volume and leaves everything else alone.
+fn soft_limit(x: f32) -> f32 {
+    const K: f32 = 0.75;
+    let a = x.abs();
+    if a <= K { x } else { (K + (1.0 - K) * ((a - K) / (1.0 - K)).tanh()).copysign(x) }
+}
+
 #[allow(clippy::type_complexity)]
 fn audio_loop(mut tracks: Vec<Track>, mix: Option<(usize, usize)>, mux: Arc<Mutex<Mux>>, stop: Arc<AtomicBool>, err: Arc<Mutex<Option<String>>>) {
     com_init();
@@ -1851,7 +1883,7 @@ fn audio_loop(mut tracks: Vec<Track>, mix: Option<(usize, usize)>, mux: Arc<Mute
             let n = mixq.0.len().min(mixq.1.len()) & !1;
             mix_buf.reserve(n);
             for (x, y) in mixq.0.drain(..n).zip(mixq.1.drain(..n)) {
-                mix_buf.push(x + y);
+                mix_buf.push(soft_limit(x + y));
             }
         }
         pending.clear();
@@ -1900,6 +1932,30 @@ fn capture_item(hwnd: Option<isize>, monitor: (i32, i32, i32, i32)) -> windows::
     }
 }
 
+/// The shortest time (seconds) between two frames Windows hands over. `Picker` can only choose among those:
+/// with every second or third refresh of the screen on offer it often had to wait a whole extra step (a 60
+/// fps clip from a 144 Hz screen: one gap in five twice as long, from a 240 Hz one: 12.5 and 25 ms in turn
+/// instead of 16.7), which looks like a small stutter. So: every refresh, or every few when the clip's rate
+/// fits the screen's exactly and nothing is lost by it.
+fn delivery_gap(hz: u32, fps: u32) -> f64 {
+    if hz == 0 {
+        return 0.5 / fps as f64;
+    }
+    let r = hz as f64 / fps as f64;
+    let n = r.round();
+    let step = if n >= 2.0 && (r - n).abs() < 0.02 * n {
+        match n as u32 {
+            n if n % 2 == 0 => n / 2,
+            n if n % 3 == 0 => n / 3,
+            _ => 1,
+        }
+    } else {
+        ((r / 4.0) as u32).max(1)
+    };
+    // (half a refresh early, so one that comes a little early still counts)
+    (step as f64 - 0.5) / hz as f64
+}
+
 struct Picker {
     fps: u32,
     t0: Option<i64>,
@@ -1908,7 +1964,7 @@ struct Picker {
 }
 
 impl Picker {
-    /// Keep this frame? At most `fps` frames a second, spaced at least 0.6 frame apart; a game drawing
+    /// Keep this frame? At most `fps` frames a second, spaced at least 0.55 frame apart; a game drawing
     /// faster than the setting is thinned evenly, a slower one keeps every frame.
     fn take(&mut self, t: i64) -> bool {
         let p = 10_000_000 / self.fps.max(1) as i64;
@@ -1918,7 +1974,7 @@ impl Picker {
             self.taken = 1;
             return true;
         };
-        if t - self.last < p * 6 / 10 {
+        if t - self.last < p * 55 / 100 {
             return false;
         }
         let allowed = ((t - t0) / p) as u64 + 2;
@@ -2079,10 +2135,8 @@ pub fn start(p: Params) -> Result<Session, String> {
     let session = fpool.CreateCaptureSession(&item).map_err(|e| format!("capture session: {e}"))?;
     let _ = session.SetIsCursorCaptureEnabled(p.cursor);
     let _ = session.SetIsBorderRequired(false);
-    // deliver every frame Windows composes (the default can hold some back)
-    // 0.60 of a clip frame matches Picker's 0.6 threshold: still skips excess refreshes on 240/360 Hz
-    // monitors without dropping 60 fps clips to 48 fps on 144 Hz monitors or stuttering on 60 Hz jitter.
-    let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: (10_000_000 / fps as i64) * 60 / 100 });
+    let hz = crate::sys::monitors().iter().find(|m| (m.x, m.y) == (p.monitor.0, p.monitor.1)).map_or(0, |m| m.hz);
+    let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: (delivery_gap(hz, fps) * 1e7) as i64 });
 
     // If the captured window closes or loses its surface during a fullscreen mode switch, stop right away
     // instead of waiting for the 2.6 s watchdog.

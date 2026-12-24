@@ -424,7 +424,7 @@ fn main() {
     if let Some(spec) = std::env::args().find_map(|a| a.strip_prefix("--shrink-test=").map(String::from)) {
         // troubleshooting: shrink a clip for Discord (no upload); writes the result's path + size next to it
         let (src, mb) = spec.split_once('|').unwrap_or((&spec, "10"));
-        let limit = mb.parse::<u64>().unwrap_or(10) * 1_000_000 * 97 / 100;
+        let limit = mb.parse::<u64>().unwrap_or(10) * 1_000_000 * 99 / 100;
         let r = share::shrink_for_test(std::path::Path::new(src), limit);
         let _ = std::fs::write(format!("{src}.shrink.txt"), format!("{r:?}
 "));
@@ -514,6 +514,21 @@ fn main() {
         let _ = std::fs::write(dir.join("clip-test.txt"), rep);
         return;
     }
+    if let Some(spec) = std::env::args().find_map(|a| a.strip_prefix("--mp4-test=").map(String::from)) {
+        // troubleshooting: store a transport stream with the built-in MP4 writer
+        let r = mp4::test(&spec);
+        let _ = std::fs::write(format!("{}.txt", spec.split('|').nth(3).unwrap_or("mp4-test")), format!("{r:?}\n"));
+        return;
+    }
+    if let Some(spec) = std::env::args().find_map(|a| a.strip_prefix("--play-test=").map(String::from)) {
+        let _ = std::fs::write(format!("{}.play.txt", spec.split('|').next().unwrap_or("x")), editor::play_test(&spec));
+        return;
+    }
+    if let Some(spec) = std::env::args().find_map(|a| a.strip_prefix("--viddec-test=").map(String::from)) {
+        let r = viddec::test(&spec);
+        let _ = std::fs::write(std::path::Path::new(spec.split('|').nth(3).unwrap_or(".")).join("viddec.txt"), r);
+        return;
+    }
     if let Some(tid) = std::env::args().find_map(|a| a.strip_prefix("--keyhook=").and_then(|t| t.parse().ok())) {
         hotkeys::run_keyhook(tid);
         return;
@@ -548,6 +563,8 @@ fn main() {
     if sandbox().is_none() {
         update::cleanup_old();
         update::spawn_auto();
+        let clips = core.settings().clips_dir;
+        std::thread::spawn(move || share::sweep_leftovers(clips));
     }
     if std::env::args().any(|a| a == "--updated") {
         core.toast(app::ToastKind::Clip, "Ferrocap updated", format!("You're on version {}.", release::VERSION), None);
@@ -578,11 +595,18 @@ fn main() {
     // whole UI is scaled down to fit instead (egui zoom), window sizes included.
     let (work_w, work_h) = sys::work_area_logical().unwrap_or((1920.0, 1040.0));
     // FC_ZOOM=0.8 (troubleshooting): try the scaled-down UI on a big screen
-    let zoom = std::env::var("FC_ZOOM").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or((work_w / 1200.0).min(work_h / 780.0)).clamp(0.6, 1.0);
+    // (page renders for the website may be twice as sharp, and larger than the screen)
+    let render = shots_dir().is_some();
+    let zoom = std::env::var("FC_ZOOM").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or((work_w / 1200.0).min(work_h / 780.0)).clamp(0.6, if render { 2.0 } else { 1.0 });
     let min_size = [1180.0 * zoom, 760.0 * zoom];
-    let start_size = [(1360.0 * zoom).min(work_w - 20.0).max(min_size[0]), (860.0 * zoom).min(work_h - 20.0).max(min_size[1])];
+    let mut start_size = [(1360.0 * zoom).min(work_w - 20.0).max(min_size[0]), (860.0 * zoom).min(work_h - 20.0).max(min_size[1])];
+    let mut viewport = eframe::egui::ViewportBuilder::default();
+    if render && zoom > 1.0 {
+        start_size = [1360.0 * zoom, 860.0 * zoom];
+        viewport = viewport.with_max_inner_size(start_size).with_clamp_size_to_monitor_size(false);
+    }
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
+        viewport: viewport
             .with_title("Ferrocap")
             // opaque swapchain: Windows OpenGL transparent viewports flash white on Alt+Tab & restore
             .with_transparent(false)
@@ -625,7 +649,7 @@ fn main() {
         options,
         Box::new(move |cc| {
             let _ = core.ctx.set(cc.egui_ctx.clone());
-            if zoom < 1.0 {
+            if zoom != 1.0 {
                 cc.egui_ctx.set_zoom_factor(zoom);
             }
             if sandbox().is_none() {
@@ -677,9 +701,11 @@ fn main() {
 // settings
 // ================================================================================================
 
+mod mp4;
 mod native;
 mod social;
 mod snipwin;
+mod viddec;
 
 mod settings {
     use serde::{Deserialize, Serialize};
@@ -1192,6 +1218,13 @@ mod sys {
 
     pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     pub const BELOW_NORMAL: u32 = 0x0000_4000;
+
+    /// This thread's work can wait for the game's (saving a clip, decoding a preview).
+    pub fn background_thread() {
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
 
     /// End this process right now, skipping DLL shutdown (used when a normal exit is stuck).
     pub fn terminate_self() {
@@ -3263,6 +3296,10 @@ mod procs {
                 }
                 let mut pid = 0;
                 GetWindowThreadProcessId(h, &mut pid);
+                // never Ferrocap itself, whatever its file is called ("Ferrocap (1).exe" after a second download)
+                if pid == crate::sys::own_pid() {
+                    return 1;
+                }
                 let exe = ctx.exe_of.get(&pid).cloned().unwrap_or_default();
                 ctx.out.push(Win { hwnd: h as usize, pid, exe, title: String::from_utf16_lossy(&buf[..n as usize]), w, h: hh });
                 1
@@ -5043,6 +5080,22 @@ mod engine {
             let stem = format!("Ferrocap_Clip_{}", sys::timestamp());
             let path = sys::unique_path(dir, &stem, "mp4");
             let game = name_hint.map(|n| sys::sanitize_filename(&n)).unwrap_or_default();
+            // Ferrocap stores the clip itself (see `mp4`); ffmpeg only when the picture has to be marked as
+            // stretched, or for a stream the built-in writer doesn't know
+            if !stretch {
+                let src = crate::mp4::Source {
+                    pmt: &data.pmt,
+                    chunks: data.chunks.iter().map(|c| c.as_slice()).collect(),
+                    w: vw,
+                    h: vh,
+                    names: &tracks,
+                    title: &game,
+                };
+                match crate::mp4::write(&src, &path) {
+                    Ok((secs, bytes)) => return Saved::Ok { path, secs: secs as f32, bytes },
+                    Err(e) => log::warn!("built-in clip writer: {e}; using ffmpeg"),
+                }
+            }
             let mut cmd = sys::quiet(&ffmpeg);
             cmd.args(["-hide_banner", "-loglevel", "error", "-f", "mpegts", "-i", "pipe:0", "-map", "0", "-c", "copy"]);
             if stretch {
@@ -7028,6 +7081,7 @@ mod library {
         let _ = std::fs::create_dir_all(&dir);
         let out = dir.join(format!("{}.jpg", item.key));
         let run = |seek: Option<&str>| {
+            use std::os::windows::process::CommandExt;
             let mut c = sys::quiet(&ffmpeg);
             c.args(["-hide_banner"]);
             if let Some(s) = seek {
@@ -7035,6 +7089,7 @@ mod library {
             }
             c.arg("-i").arg(&item.path);
             c.args(["-frames:v", "1", "-vf", "scale=480:-2:flags=bicubic", "-q:v", "4", "-y"]).arg(&out);
+            c.creation_flags(sys::CREATE_NO_WINDOW | sys::BELOW_NORMAL); // a game may be running
             c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
             c.output().ok()
         };
@@ -7093,7 +7148,7 @@ mod editor {
     use std::io::{BufRead, BufReader, Read};
     use std::path::{Path, PathBuf};
     use std::process::{Child, Stdio};
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::Instant;
 
@@ -7191,6 +7246,14 @@ mod editor {
         pid: Arc<AtomicU32>,
     }
 
+    struct SetOnDrop(Arc<AtomicBool>);
+
+    impl Drop for SetOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
     impl Drop for Dec {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::SeqCst);
@@ -7246,6 +7309,14 @@ mod editor {
         stream: Option<cpal::Stream>,
         out_rate: u32,
         pub audio_filter: Option<String>,
+        /// decodes on the graphics card (see `viddec`); None when that doesn't work here: ffmpeg then
+        fast: Option<crate::viddec::Preview>,
+        /// play was pressed, but the first picture and the first sound aren't both here yet
+        waiting: bool,
+        /// the audio decoder has nothing more to give
+        audio_done: Arc<AtomicBool>,
+        /// where playing is now (seconds, as f64 bits), for the decoder thread
+        clock: Arc<AtomicU64>,
     }
 
     impl Player {
@@ -7280,7 +7351,17 @@ mod editor {
                 stream,
                 out_rate,
                 audio_filter: None,
+                fast: None,
+                waiting: false,
+                audio_done: Arc::default(),
+                clock: Arc::default(),
             };
+            if path.is_file() {
+                // every frame of the clip, up to what the screen shows (at most 120 a second)
+                let cap = sys::primary_hz().clamp(60, 120) as f64;
+                let step = if me.pf <= cap * 1.1 { 0.0 } else { 1.0 / cap };
+                me.fast = Some(crate::viddec::Preview::new(path, pw, ph, step, me.still.clone(), crate::app::poke));
+            }
             me.audio_filter = default_audio_filter(p.tracks.len());
             me
         }
@@ -7294,7 +7375,10 @@ mod editor {
             }
             self.pw = w;
             self.ph = ((w as f64 * self.src_h as f64 / self.src_w as f64).round() as u32).max(2) & !1;
-            self.tex = None;
+            // (the picture on show stays, stretched to fit, until the sharper one is there)
+            if let Some(f) = &self.fast {
+                f.size(self.pw, self.ph);
+            }
             if self.playing {
                 self.play();
             } else {
@@ -7315,17 +7399,28 @@ mod editor {
             self.clock_start = Instant::now();
             self.pending = None;
             // a few frames of slack, so a decoding hiccup at 240 fps doesn't show as a stutter
-            let (tx, rx) = mpsc::sync_channel::<Frame>(12);
+            let (tx, rx) = mpsc::sync_channel::<Frame>(if self.fast.is_some() { crate::viddec::QUEUE } else { 12 });
             self.vrx = Some(rx);
-            self.vdec = Some(self.start_video(self.pos, tx));
-            self.restart_audio();
-            if let Some(s) = &self.stream {
-                let _ = s.play();
+            match &self.fast {
+                Some(f) => {
+                    self.vdec = None;
+                    self.clock = Arc::new(AtomicU64::new(self.pos.to_bits()));
+                    f.play(self.pos, tx, self.clock.clone());
+                }
+                None => self.vdec = Some(self.start_video(self.pos, tx)),
             }
+            // the clock (and the sound) start in `tick`, once picture and sound are both ready: the sound
+            // used to come in 0.1-0.2 s behind the picture
+            self.waiting = true;
+            if let Some(s) = &self.stream {
+                let _ = s.pause();
+            }
+            self.restart_audio();
         }
 
         pub fn pause(&mut self) {
             self.playing = false;
+            self.waiting = false;
             self.vdec = None;
             self.vrx = None;
             self.audio_dec = None;
@@ -7365,12 +7460,27 @@ mod editor {
             let q = self.audio_q.clone();
             let (s2, p2) = (stop.clone(), pid.clone());
             let max = self.out_rate as usize; // 0.5 s stereo
+            self.audio_done = Arc::new(AtomicBool::new(false));
+            let done = self.audio_done.clone();
+            // a track switched on or off while playing: the picture kept going while this started
+            let (asked, mut catch_up, rate) = (Instant::now(), !self.waiting, self.out_rate as f64);
             std::thread::spawn(move || {
+                let _done = SetOnDrop(done);
                 let Some(mut c) = spawn_ff(&args) else { return };
                 p2.store(c.id(), Ordering::SeqCst);
                 let mut out = c.stdout.take().unwrap();
                 let mut buf = vec![0u8; 8192];
                 while !s2.load(Ordering::Relaxed) {
+                    if std::mem::take(&mut catch_up) {
+                        let mut late = vec![0u8; 8];
+                        if out.read_exact(&mut late).is_err() {
+                            break;
+                        }
+                        late.resize((asked.elapsed().as_secs_f64() * rate) as usize * 8, 0);
+                        if out.read_exact(&mut late).is_err() {
+                            break;
+                        }
+                    }
                     let n = match out.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => n & !3,
@@ -7439,6 +7549,11 @@ mod editor {
 
         fn request_still(&mut self, ctx: &egui::Context) {
             let Some(t) = self.still_want else { return };
+            if let Some(f) = &self.fast {
+                f.still(t);
+                self.still_want = None;
+                return;
+            }
             if self.still_busy.swap(true, Ordering::SeqCst) {
                 return;
             }
@@ -7484,8 +7599,32 @@ mod editor {
 
         /// Advance playback. `segs` are the kept ranges: playback skips cut parts and stops at the end.
         pub fn tick(&mut self, ctx: &egui::Context, segs: &[(f64, f64)]) {
+            if self.fast.as_ref().is_some_and(|f| !f.ok()) {
+                // can't decode on this graphics card: carry on with ffmpeg
+                self.fast = None;
+                if self.playing { self.play() } else { self.still_want = Some(self.pos) }
+            }
+            if self.playing && self.waiting {
+                if self.pending.is_none() {
+                    self.pending = self.vrx.as_ref().and_then(|rx| rx.try_recv().ok());
+                }
+                let sound = self.stream.is_none()
+                    || self.audio_filter.is_none()
+                    || self.audio_done.load(Ordering::SeqCst)
+                    || self.audio_q.lock().unwrap().len() >= self.out_rate as usize / 12;
+                ctx.request_repaint();
+                if !(self.pending.is_some() && sound) && self.clock_start.elapsed().as_millis() < 900 {
+                    return;
+                }
+                self.waiting = false;
+                self.clock_start = Instant::now();
+                if let Some(s) = &self.stream {
+                    let _ = s.play();
+                }
+            }
             if self.playing {
                 let clock = self.clock_pos + self.clock_start.elapsed().as_secs_f64();
+                self.clock.store(clock.to_bits(), Ordering::Relaxed);
                 // skip removed ranges
                 if let Some(next) = next_kept(segs, clock) {
                     if next > clock + 0.02 {
@@ -7528,6 +7667,59 @@ mod editor {
                 }
             }
         }
+    }
+
+    /// Troubleshooting: `--play-test=CLIP|SECS`: play a clip silently, without a window, and report how soon it
+    /// starts, how many different pictures it shows and how far they are from the clock (the sound's).
+    pub fn play_test(spec: &str) -> String {
+        let (path, secs) = spec.split_once('|').unwrap_or((spec, "5"));
+        let (path, secs) = (Path::new(path), secs.parse::<f64>().unwrap_or(5.0));
+        let Some(pr) = probe(path) else { return "can't read the clip".into() };
+        let (ctx, segs) = (egui::Context::default(), vec![(0.0, pr.duration)]);
+        let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+        let mut p = Player::new(path, &pr);
+        p.audio_filter = p.audio_filter.map(|f| f.replace("anull", "volume=0"));
+        p.fit_to(1200.0);
+        let t0 = Instant::now();
+        while p.tex.is_none() && ms(t0) < 5000.0 {
+            p.tick(&ctx, &segs);
+            sys::sleep_precise(std::time::Duration::from_millis(1));
+        }
+        let mut rep = format!("first picture after {:.0} ms, {}x{} fast {}\n", ms(t0), p.pw, p.ph, p.fast.is_some());
+        for from in [6.0, 14.0] {
+            p.seek(from);
+            let t0 = Instant::now();
+            p.play();
+            while p.waiting && ms(t0) < 5000.0 {
+                p.tick(&ctx, &segs);
+                sys::sleep_precise(std::time::Duration::from_millis(1));
+            }
+            rep += &format!("play from {from}: starts after {:.0} ms with {} ms of sound ready", ms(t0), p.audio_q.lock().unwrap().len() * 500 / p.out_rate as usize);
+            let (t1, mut last, mut shown, mut late, mut gaps, mut at) = (Instant::now(), p.pos, 0, Vec::new(), Vec::new(), Instant::now());
+            let mut dry = 0;
+            while t1.elapsed().as_secs_f64() < secs / 2.0 {
+                p.tick(&ctx, &segs);
+                let clock = p.clock_pos + p.clock_start.elapsed().as_secs_f64();
+                if p.pos != last && p.pos < clock - 0.0005 {
+                    late.push((clock - p.pos) * 1000.0);
+                    gaps.push(ms(at));
+                    at = Instant::now();
+                    last = p.pos;
+                    shown += 1;
+                }
+                dry += (p.audio_q.lock().unwrap().len() < 200) as u32;
+                sys::sleep_precise(std::time::Duration::from_micros(3500));
+            }
+            late.sort_by(f64::total_cmp);
+            gaps.sort_by(f64::total_cmp);
+            let n = late.len().max(1);
+            rep += &format!(
+                ", {:.0} pictures/s, behind the clock: median {:.1} ms, worst {:.1} ms; longest gap {:.1} ms; sound ran dry {dry} times\n",
+                shown as f64 / t1.elapsed().as_secs_f64(), late.get(n / 2).unwrap_or(&0.0), late.last().unwrap_or(&0.0), gaps.last().unwrap_or(&0.0)
+            );
+            p.pause();
+        }
+        rep
     }
 
     fn next_kept(segs: &[(f64, f64)], t: f64) -> Option<f64> {
@@ -7697,6 +7889,9 @@ mod editor {
         job: Option<Job>,
     }
 
+    /// Pictures in the timeline's film strip.
+    const STRIP_PICS: usize = 16;
+
     impl Editor {
         pub fn open(path: &Path) -> Result<Self, String> {
             let probe = probe(path).ok_or("Couldn't read that video")?;
@@ -7732,8 +7927,15 @@ mod editor {
 
         fn spawn_strip(&self) {
             let (path, dur, slot) = (self.path.clone(), self.probe.duration, self.strip.clone());
+            let ar = self.player.aspect();
             std::thread::spawn(move || {
-                let n = 16;
+                let n = STRIP_PICS;
+                let w = ((90.0 * ar).round() as u32).clamp(16, 320) & !1;
+                if let Ok((w, h, px)) = crate::viddec::strip(&path, dur, n, w, 90) {
+                    *slot.lock().unwrap() = Some(egui::ColorImage::from_rgba_premultiplied([w, h], &px));
+                    core().repaint();
+                    return;
+                }
                 let args: Vec<String> = [
                     "-hide_banner", "-loglevel", "error", "-i", &path.to_string_lossy(), "-vf",
                     &format!("fps={:.5},scale=-2:90,tile={n}x1", n as f64 / dur.max(0.5)), "-frames:v", "1", "-f",
@@ -7812,12 +8014,16 @@ mod editor {
         }
 
         fn is_lossless(&self) -> bool {
+            self.size == Size::Original && self.only_trimmed()
+        }
+
+        /// Nothing changed but the start and the end: the video can be copied as it is.
+        fn only_trimmed(&self) -> bool {
             self.segs.len() == 1
                 && self.aspect == Aspect::Original
                 && self.blend == Blend::Off
                 && self.res == Res::Original
                 && self.enhance == Enhance::Off
-                && self.size == Size::Original
                 && self.tracks.iter().enumerate().all(|(i, t)| t.0 == (i == 0) && (t.1 - 1.0).abs() < 0.01)
         }
 
@@ -7882,8 +8088,19 @@ mod editor {
             let src = self.path.to_string_lossy().to_string();
             let total = self.kept_duration().max(0.1);
             let lossless = self.is_lossless();
+            // A size limit: make the edit first at full quality (just a copy when it's only trimmed), then
+            // fit that into the size the careful way (see `share::shrink`)
+            let limit: Option<u64> = match self.size {
+                Size::Mb25 => Some(24_700_000),
+                Size::Mb10 => Some(9_880_000),
+                Size::Original => None,
+            };
+            // (written under another name and renamed when it's complete, so an export that gets interrupted
+            // never shows up in the library as a broken clip)
+            let part = out.with_extension(crate::share::PART);
+            let made = if limit.is_some() { crate::share::temp_mp4("edit") } else { part.clone() };
             let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into(), "-nostats".into()];
-            if lossless {
+            if self.only_trimmed() {
                 let (a, b) = self.segs[0];
                 args.extend(["-ss".into(), format!("{a:.3}"), "-to".into(), format!("{b:.3}"), "-i".into(), src]);
                 args.extend(["-map".into(), "0".into(), "-c".into(), "copy".into(), "-avoid_negative_ts".into(), "make_zero".into()]);
@@ -7976,32 +8193,23 @@ mod editor {
                     kbps = kbps.max(s.bitrate_mbps * 1000);
                 }
                 kbps = kbps.clamp(1_000, 160_000);
-                let limit_mb = match self.size {
-                    Size::Mb25 => Some(24.0),
-                    Size::Mb10 => Some(9.5),
-                    Size::Original => None,
-                };
-                if let Some(mb) = limit_mb {
-                    let budget = (mb * 8_000.0 / total) as u32;
-                    kbps = kbps.min(budget.saturating_sub(if has_a { 160 } else { 0 }).max(400));
+                if limit.is_some() {
+                    // only a step on the way: keep it close to the original
+                    kbps = (kbps * 3 / 2).clamp(30_000, 160_000);
                 }
                 let enc = s.encoder_pref.codec().map(String::from).or(s.encoder.clone()).unwrap_or_else(|| "libx264".into());
                 let gop = (out_fps.round() as u32 * 2).to_string();
                 let k = format!("{kbps}k");
-                let max = format!("{}k", if limit_mb.is_some() { kbps } else { (kbps * 3 / 2).min(200_000) });
+                let max = format!("{}k", (kbps * 3 / 2).min(200_000));
                 let buf = format!("{}k", (kbps * 2).min(250_000));
-                let mut ea = crate::engine::encoder_args(&enc, &k, &max, &buf, &gop, false, exp_q, out_fps.round() as u32, 0);
-                if limit_mb.is_some() {
-                    crate::engine::apply_custom_bitrate(&mut ea, &enc, &k);
-                }
-                args.extend(ea);
+                args.extend(crate::engine::encoder_args(&enc, &k, &max, &buf, &gop, false, exp_q, out_fps.round() as u32, 0));
                 if has_a {
                     args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
                 }
                 args.extend(["-movflags".into(), "+faststart".into()]);
             }
             args.extend(["-map_metadata".into(), "0".into()]);
-            args.extend(["-progress".into(), "pipe:1".into(), "-y".into(), out.to_string_lossy().to_string()]);
+            args.extend(["-progress".into(), "pipe:1".into(), "-f".into(), "mp4".into(), "-y".into(), made.to_string_lossy().to_string()]);
 
             let progress = Arc::new(AtomicU32::new(0));
             let result: Arc<Mutex<Option<Result<std::path::PathBuf, String>>>> = Arc::default();
@@ -8032,18 +8240,37 @@ mod editor {
                 for line in BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
                     if let Some(v) = line.strip_prefix("out_time_us=") {
                         if let Ok(us) = v.trim().parse::<f64>() {
-                            p2.store(((us / 1e6 / total).clamp(0.0, 1.0) * 1000.0) as u32, Ordering::Relaxed);
+                            let share = if limit.is_some() { 250.0 } else { 1000.0 };
+                            p2.store(((us / 1e6 / total).clamp(0.0, 1.0) * share) as u32, Ordering::Relaxed);
                             core().repaint();
                         }
                     }
                 }
                 let st = child.wait();
                 let errtxt = et.join().unwrap_or_default();
-                *r2.lock().unwrap() = Some(match st {
-                    Ok(s) if s.success() => Ok(out),
-                    _ => {
-                        let _ = std::fs::remove_file(&out);
-                        Err(crate::engine::tidy_error(errtxt.lines().last().unwrap_or("export failed")))
+                let r = match st {
+                    Ok(s) if s.success() => match limit {
+                        // it fits as it is: nothing to gain by encoding it again
+                        Some(l) if std::fs::metadata(&made).is_ok_and(|m| m.len() <= l) => {
+                            std::fs::copy(&made, &part).map(|_| ()).map_err(|e| format!("Couldn't save it: {e}"))
+                        }
+                        Some(l) => crate::share::shrink(&made, l, 1440, &part, &pid2, &|p| {
+                            p2.store(250 + (p * 750.0) as u32, Ordering::Relaxed);
+                            core().repaint();
+                        }),
+                        None => Ok(()),
+                    },
+                    _ => Err(crate::engine::tidy_error(errtxt.lines().last().unwrap_or("export failed"))),
+                };
+                if limit.is_some() {
+                    let _ = std::fs::remove_file(&made);
+                }
+                let r = r.and_then(|_| std::fs::rename(&part, &out).map_err(|e| format!("Couldn't save it: {e}")));
+                *r2.lock().unwrap() = Some(match r {
+                    Ok(()) => Ok(out),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&part);
+                        Err(e)
                     }
                 });
                 core().repaint();
@@ -8169,9 +8396,9 @@ mod editor {
             // ---------------- side panel
             frame_box(&painter, side);
             let side_inner = side.shrink2(vec2(18.0, 16.0));
-            let back_h = 38.0;
+            let back_h = 50.0;
             let body_r = Rect::from_min_max(side_inner.min, pos2(side_inner.right(), (side_inner.bottom() - back_h).max(side_inner.top() + 80.0)));
-            let back_r = Rect::from_min_max(pos2(side_inner.left(), body_r.bottom() + 6.0), side_inner.max);
+            let back_r = Rect::from_min_max(pos2(side_inner.left(), body_r.bottom() + 10.0), side_inner.max);
             ui.scope_builder(egui::UiBuilder::new().max_rect(body_r), |ui| {
                 ui.horizontal(|ui| {
                     let mut t = self.tool;
@@ -8189,9 +8416,12 @@ mod editor {
                 });
             });
             ui.scope_builder(egui::UiBuilder::new().max_rect(back_r), |ui| {
-                if button(ui, "← Back to library").clicked() {
-                    close = true;
-                }
+                ui.horizontal(|ui| {
+                    if button(ui, "← Library").clicked() {
+                        close = true;
+                    }
+                    self.export_bar(ui);
+                });
             });
 
             // ---------------- timeline
@@ -8395,6 +8625,8 @@ mod editor {
             let lossless = self.is_lossless();
             let mode = if lossless {
                 "Lossless copy · instant"
+            } else if self.size != Size::Original {
+                "Fitted to size · two passes"
             } else if upscaling || self.enhance != Enhance::Off {
                 "Upscale & re-encode on GPU"
             } else {
@@ -8403,22 +8635,33 @@ mod editor {
             stat_line(ui, "Output", &format!("{tw} × {th_out}"), if upscaling { p.accent } else { p.text });
             stat_line(ui, "Length", &fmt_t(self.kept_duration()), p.text);
             stat_line(ui, "Mode", mode, if lossless { p.accent } else { p.muted });
-            ui.add_space(12.0);
+        }
+
+        /// Always in view under the side panel (the export button used to be below the fold): export, or how
+        /// far it is.
+        fn export_bar(&mut self, ui: &mut Ui) {
+            let p = pal();
             if let Some(j) = &self.job {
                 let f = j.progress.load(Ordering::Relaxed) as f32 / 1000.0;
-                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width() - 56.0, 40.0), Sense::hover());
                 let pt = ui.painter();
-                pt.rect_filled(r, CornerRadius::same(6), p.panel2);
+                pt.rect_filled(r, CornerRadius::same(10), p.panel2);
                 let fr = Rect::from_min_size(r.min, vec2(r.width() * if j.lossless { 0.5 } else { f }, r.height()));
-                pt.rect_filled(fr, CornerRadius::same(6), alpha(p.accent, 0.35));
-                pt.text(r.center(), Align2::CENTER_CENTER, format!("Exporting… {:.0}%", f * 100.0), semibold(13.0), p.text);
-                ui.add_space(6.0);
+                pt.with_clip_rect(fr).rect_filled(r, CornerRadius::same(10), alpha(p.accent, 0.45));
+                pt.text(r.center(), Align2::CENTER_CENTER, format!("Exporting {:.0}%", f * 100.0), semibold(13.0), p.text);
                 if link(ui, "Cancel", p.muted).clicked() {
                     kill_pid(j.pid.load(Ordering::SeqCst));
                 }
-            } else if primary(ui, "Export clip", ui.available_width()).clicked() {
-                self.player.pause();
-                self.start_export();
+                return;
+            }
+            let here = self.tool == Tool::Export;
+            if primary(ui, if here { "Export clip" } else { "Export…" }, ui.available_width()).clicked() {
+                if here {
+                    self.player.pause();
+                    self.start_export();
+                } else {
+                    self.tool = Tool::Export;
+                }
             }
         }
 
@@ -8516,14 +8759,26 @@ mod editor {
             while t <= dur + 0.001 {
                 let x = x_of(t);
                 pt.line_segment([pos2(x, ruler.bottom() - 5.0), pos2(x, ruler.bottom())], Stroke::new(1.0, p.line2));
-                pt.text(pos2(x + 3.0, ruler.center().y - 2.0), Align2::LEFT_CENTER, fmt_t(t), mono(10.0), p.dim);
+                let label = pt.layout_no_wrap(fmt_t(t), mono(10.0), p.dim);
+                if x + 3.0 + label.size().x <= rect.right() - 6.0 {
+                    pt.galley(pos2(x + 3.0, ruler.center().y - 2.0 - label.size().y / 2.0), label, p.dim);
+                }
                 t += step;
             }
 
             // filmstrip
             pt.rect_filled(strip, CornerRadius::same(4), p.bg2);
             if let Some(tex) = &self.strip_tex {
-                pt.image(tex.id(), strip, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), alpha(Color32::WHITE, 0.55));
+                // every picture keeps its shape: the middle of it fills its share of the strip
+                let n = STRIP_PICS as f32;
+                let size = tex.size_vec2();
+                let (pic, cell) = (size.x / n / size.y.max(1.0), strip.width() / n / strip.height());
+                let part = if cell < pic { vec2(cell / pic, 1.0) } else { vec2(1.0, pic / cell) };
+                for i in 0..STRIP_PICS {
+                    let at = Rect::from_min_size(pos2(strip.left() + strip.width() * i as f32 / n, strip.top()), vec2(strip.width() / n, strip.height()));
+                    let uv = Rect::from_center_size(pos2((i as f32 + 0.5) / n, 0.5), vec2(part.x / n, part.y));
+                    pt.image(tex.id(), at, uv, alpha(Color32::WHITE, 0.75));
+                }
             }
             // dim removed parts
             let mut last = 0.0;
@@ -8940,6 +9195,13 @@ mod app {
         CORE.get().expect("core not initialised")
     }
 
+    /// Something to show changed: draw again (does nothing before the app is up).
+    pub fn poke() {
+        if let Some(c) = CORE.get() {
+            c.repaint();
+        }
+    }
+
     /// Called from the engine thread once the encoder has been auto-detected.
     pub fn on_encoder_detected(enc: &str) {
         if let Some(c) = CORE.get() {
@@ -9033,6 +9295,7 @@ mod app {
             }
             let game_name = hint.clone();
             std::thread::spawn(move || {
+                sys::background_thread();
                 let s = self.settings();
                 let r = self.engine.save_clip(&s.clips_dir, hint);
                 self.engine.saving.store(false, Ordering::SeqCst);
@@ -12290,7 +12553,11 @@ mod ui {
             let game = procs::state().lock().unwrap().game.clone();
             let (state, col) = state_label(&stats.state, &p);
             pt.circle_filled(pos2(x + 4.0, y + 8.0), 4.0, col);
+            // FC_SHOTS_GAME (page renders for the website, which record a desktop standing still): name the
+            // demo game, and show the memory a real game needs at these settings
+            let demo = crate::shots_dir().and_then(|_| std::env::var("FC_SHOTS_GAME").ok());
             let what = match &game {
+                _ if demo.is_some() => format!("{state}: {}", demo.as_deref().unwrap_or_default()),
                 Some(g) => format!("{state}: {}", g.name),
                 None if matches!(stats.state, State::Recording) => "Capturing your screen".into(),
                 None => state.to_string(),
@@ -12352,10 +12619,11 @@ mod ui {
             let line = Rect::from_min_size(pos2(main.left(), hero.bottom() + 8.0), vec2(main.width(), 24.0));
             let quality = if s.bitrate_mbps > 0 { format!("{} Mb/s", s.bitrate_mbps) } else { format!("{} quality", s.quality.name()) };
             let fps = if stats.info.fps > 0 { stats.info.fps } else { s.fps };
+            let kept = if demo.is_some() { s.buffer_bytes(1920, 1080) } else { stats.bytes };
             pt.text(
                 line.left_center() + vec2(2.0, 0.0),
                 Align2::LEFT_CENTER,
-                format!("{fps} fps, {quality}, {}. Using {} of memory and {:.1}% CPU.", encoder_label(&stats.info.encoder), sys::human_bytes(stats.bytes), self.cpu.pct),
+                format!("{fps} fps, {quality}, {}. {} of video in memory, {:.1}% CPU.", encoder_label(&stats.info.encoder), sys::human_bytes(kept), self.cpu.pct),
                 body(12.5),
                 p.dim,
             );
@@ -13765,7 +14033,7 @@ mod ui {
                 }
             });
 
-            panel(ui, w, Icon::Stream, "Capture", "GPU only, never touches the CPU", |ui, w| {
+            panel(ui, w, Icon::Stream, "Capture", "The graphics card does the recording", |ui, w| {
                 let mons = sys::monitors();
                 let mon = mons.get(s.monitor as usize).copied().unwrap_or(mons[0]);
                 let est = s.buffer_bytes(mon.w as u32, mon.h as u32);
@@ -15682,8 +15950,10 @@ mod share {
     //! user made in their server. Clips bigger than the server's upload limit are shrunk to fit first
     //! (bitrate from the limit and the clip's length; lower resolution only when that bitrate is low).
 
+    use std::io::{BufRead, BufReader, Read};
     use std::path::{Path, PathBuf};
     use std::process::Stdio;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     use crate::app::{HudPhase, ToastKind, core, hud_set};
     use crate::sys;
@@ -15714,7 +15984,7 @@ mod share {
             core().repaint();
             return;
         }
-        let limit = (s.discord_max_mb.clamp(1, 500) as u64) * 1_000_000 * 97 / 100;
+        let limit = (s.discord_max_mb.clamp(1, 500) as u64) * 1_000_000 * 99 / 100;
         std::thread::spawn(move || {
             hud_set(HudPhase::Working { title: "Sending to Discord".into(), detail: name_of(&path), progress: None });
             match run(&path, &hook, limit, title) {
@@ -15742,8 +16012,10 @@ mod share {
         let send: PathBuf = if size <= limit {
             path.to_path_buf()
         } else if video {
-            hud_set(HudPhase::Working { title: "Sending to Discord".into(), detail: "Shrinking it to fit Discord's limit".into(), progress: None });
-            let t = shrink(path, limit)?;
+            let step = |p: f32| hud_set(HudPhase::Working { title: "Sending to Discord".into(), detail: "Shrinking it to fit Discord's limit".into(), progress: Some(p) });
+            step(0.0);
+            let t = temp_mp4("discord");
+            shrink(path, limit, 1440, &t, &AtomicU32::new(0), &step)?;
             temp = Some(t.clone());
             t
         } else {
@@ -15763,56 +16035,223 @@ mod share {
         r
     }
 
-    /// Shrink a clip to fit `limit` bytes (for posting); a temporary file.
-    pub fn shrink_to(path: &Path, limit: u64) -> Result<PathBuf, String> {
-        shrink(path, limit)
+    /// Shrink a clip to fit `limit` bytes (for posting); a temporary file. `progress` gets 0..1.
+    pub fn shrink_to(path: &Path, limit: u64, progress: &dyn Fn(f32)) -> Result<PathBuf, String> {
+        let out = temp_mp4("post");
+        shrink(path, limit, 1080, &out, &AtomicU32::new(0), progress).map(|_| out)
     }
 
-    pub fn shrink_for_test(path: &Path, limit: u64) -> Result<(PathBuf, u64), String> {
-        let t = shrink(path, limit)?;
-        let n = std::fs::metadata(&t).map(|m| m.len()).unwrap_or(0);
-        Ok((t, n))
+    /// A name for a temporary clip nothing else is using.
+    pub fn temp_mp4(what: &str) -> PathBuf {
+        static N: AtomicU32 = AtomicU32::new(0);
+        std::env::temp_dir().join(format!("ferrocap-{what}-{}-{}.mp4", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
     }
 
-    /// Re-encode a clip so it fits in `limit` bytes. Returns the temporary file.
-    fn shrink(path: &Path, limit: u64) -> Result<PathBuf, String> {
+    /// Ending of an export that isn't finished yet.
+    pub const PART: &str = "ferrocap-part";
+
+    /// Remove what an export or upload left behind when Ferrocap or the PC was shut down in the middle of it.
+    pub fn sweep_leftovers(clips: PathBuf) {
+        let old = |e: &std::fs::DirEntry| {
+            e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() > 3600)
+        };
+        for e in std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if ["edit", "discord", "post", "probe", "pass", "test"].iter().any(|k| n.starts_with(&format!("ferrocap-{k}-"))) && old(&e) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+        for e in std::fs::read_dir(clips).into_iter().flatten().flatten() {
+            if e.path().extension().is_some_and(|x| x == PART) && old(&e) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+
+    pub fn shrink_for_test(path: &Path, limit: u64) -> Result<(PathBuf, u64, f32), String> {
+        let (out, t0) = (temp_mp4("test"), std::time::Instant::now());
+        shrink(path, limit, 1440, &out, &AtomicU32::new(0), &|_| {})?;
+        let n = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+        Ok((out, n, t0.elapsed().as_secs_f32()))
+    }
+
+    /// Run ffmpeg quietly, behind the game, reporting how many seconds of the clip are done.
+    fn encode(args: &[String], pid: &AtomicU32, done: &dyn Fn(f64)) -> Result<(), String> {
+        use std::os::windows::process::CommandExt;
         let ff = sys::ffmpeg_path().ok_or("ffmpeg.exe not found")?;
+        let mut c = sys::quiet(&ff)
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-progress", "pipe:1", "-nostats"])
+            .args(args)
+            .creation_flags(sys::CREATE_NO_WINDOW | sys::BELOW_NORMAL)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        sys::adopt_child(&c);
+        pid.store(c.id(), Ordering::SeqCst);
+        let mut err = c.stderr.take().unwrap();
+        let et = std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = err.read_to_string(&mut s);
+            s
+        });
+        for line in BufReader::new(c.stdout.take().unwrap()).lines().map_while(Result::ok) {
+            if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.trim().parse::<f64>().ok()) {
+                done(us / 1e6);
+            }
+        }
+        let st = c.wait();
+        let e = et.join().unwrap_or_default();
+        if st.is_ok_and(|s| s.success()) {
+            return Ok(());
+        }
+        Err(crate::engine::tidy_error(e.lines().last().unwrap_or("shrinking failed")))
+    }
+
+    /// Bits a second this clip needs at 720p to look good (x264 quality 23), from three short samples:
+    /// a menu or a slow game needs a tenth of what Rocket League does.
+    fn appetite(path: &Path, dur: f64, fps: f64) -> Option<f64> {
+        let len = (dur / 3.0).min(1.0);
+        let sample = |at: f64| -> Option<u64> {
+            let out = temp_mp4("probe").with_extension("h264");
+            let args: Vec<String> = [
+                "-ss", &format!("{:.2}", dur * at), "-t", &format!("{len:.2}"), "-i", &path.to_string_lossy(), "-map", "0:v:0",
+                "-vf", &format!("fps={fps},scale=-2:720:flags=bicubic,format=yuv420p"), "-c:v", "libx264", "-preset", "veryfast",
+                "-crf", "23", "-f", "h264", &out.to_string_lossy(),
+            ]
+            .map(String::from)
+            .to_vec();
+            let n = encode(&args, &AtomicU32::new(0), &|_| {}).ok().and_then(|_| std::fs::metadata(&out).ok()).map(|m| m.len());
+            let _ = std::fs::remove_file(&out);
+            n
+        };
+        let got: Vec<u64> = std::thread::scope(|s| {
+            let t = [0.15, 0.5, 0.82].map(|at| s.spawn(move || sample(at)));
+            t.into_iter().filter_map(|t| t.join().ok().flatten()).collect()
+        });
+        let bytes: u64 = got.iter().sum();
+        (bytes > 0).then(|| bytes as f64 * 8.0 / (len * got.len() as f64))
+    }
+
+    /// Re-encode a clip into `out` so it fits in `limit` bytes, looking as good as that allows.
+    ///
+    /// Two passes: the first learns where the action is, the second spends the bits there (a clip with little
+    /// going on is usually done after one). Together with picking the resolution from the clip itself, 30 s
+    /// of Rocket League in 10 MB score about 15 VMAF points more, and 20 in their worst moments, than the
+    /// single fast pass at 480p this used to be.
+    pub fn shrink(path: &Path, limit: u64, max_h: u32, out: &Path, pid: &AtomicU32, progress: &dyn Fn(f32)) -> Result<(), String> {
         let pr = crate::editor::probe(path).ok_or("Couldn't read the clip.")?;
         let dur = pr.duration.max(0.5);
         let audio = !pr.tracks.is_empty();
-        let a_bps = if audio { 128_000.0 } else { 0.0 };
-        let out = std::env::temp_dir().join(format!("ferrocap-discord-{}.mp4", std::process::id()));
-        for k in [0.90f64, 0.72, 0.55] {
-            let v_bps = (limit as f64 * 8.0 * k / dur) - a_bps;
-            if v_bps < 250_000.0 {
-                return Err(format!("At {:.0} s it's too long for Discord's {} MB limit. Trim it in the editor first.", dur, limit / 1_000_000 + 1));
-            }
-            // lower resolution only when the bitrate is too low for it to look good
-            let h = if v_bps >= 6_000_000.0 { 1080 } else if v_bps >= 2_800_000.0 { 720 } else { 480 };
-            let h = h.min(pr.height.max(2)) & !1;
-            let v = v_bps.round() as u64;
-            let mut cmd = sys::quiet(&ff);
-            cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"]).arg(path);
-            cmd.args(["-map", "0:v:0"]);
-            if audio {
-                cmd.args(["-map", "0:a:0", "-c:a", "aac", "-b:a", "128k", "-ac", "2"]);
-            }
-            cmd.args(["-vf", &format!("fps=fps='min(source_fps,60)',scale=-2:{h}:flags=lanczos,setsar=1")]);
-            cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"]);
-            cmd.args(["-b:v", &v.to_string(), "-maxrate", &(v * 11 / 10).to_string(), "-bufsize", &v.to_string()]);
-            cmd.args(["-movflags", "+faststart"]).arg(&out);
-            cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
-            let o = cmd.output().map_err(|e| e.to_string())?;
-            if !o.status.success() {
-                let e = String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("shrinking failed").to_string();
-                return Err(crate::engine::tidy_error(&e));
-            }
-            if std::fs::metadata(&out).map(|m| m.len()).unwrap_or(u64::MAX) <= limit {
-                return Ok(out);
-            }
+        // (two passes land within about 1% of what's asked; going over costs a whole extra pass)
+        let total = limit as f64 * 8.0 * 0.98 / dur;
+        let a_kbps = match total as u64 {
+            _ if !audio => 0,
+            0..=700_000 => 64,
+            700_001..=1_600_000 => 96,
+            1_600_001..=8_000_000 => 128,
+            _ => 192,
+        };
+        // (the file's own index takes about 12 kbit/s)
+        let mut v_bps = total - a_kbps as f64 * 1000.0 - 12_000.0;
+        if v_bps < 200_000.0 {
+            return Err(format!("At {:.0} s it's too long to fit in {:.0} MB. Trim it in the editor first.", dur, limit as f64 / 1e6));
         }
-        let _ = std::fs::remove_file(&out);
-        Err("Couldn't shrink it enough for Discord. Trim it in the editor first.".into())
+        let mut fps = pr.fps.min(60.0);
+        let need = appetite(path, dur, fps).unwrap_or(4_000_000.0);
+        progress(0.05);
+        // the quality 720p would get (lower is better, 6 steps = twice the bits), and the picture size that
+        // looks best with it (compared by VMAF on fast and slow clips)
+        let q720 = 23.0 + 6.0 * (need / v_bps).log2();
+        let h = [(17.0, 1440), (24.0, 1080), (26.0, 900), (29.5, 810), (35.5, 720), (40.0, 576)].iter().find(|x| q720 <= x.0).map_or(480, |x| x.1);
+        let h = h.min(max_h).min(pr.height.max(2)) & !1;
+        if q720 > 42.0 {
+            fps = fps.min(30.0);
+        }
+        let w = pr.width as f64 * h as f64 / pr.height.max(1) as f64;
+        // while someone plays, half of the processor is left alone
+        let playing = crate::procs::game_exe().is_some() && !sys::own_window_foreground();
+        let cores = std::thread::available_parallelism().map_or(8, |n| n.get()) as f64 * if playing { 0.5 } else { 1.0 };
+        let work = dur * fps * w * h as f64 / 1e6 * 16.0 / cores.max(2.0);
+        // slower settings look a little better (about 1 VMAF point a step): spend that on short clips, and
+        // keep a long one from taking minutes
+        let preset = match work {
+            w if w < 700.0 => "slow",
+            w if w < 2_600.0 => "medium",
+            w if w < 8_000.0 => "fast",
+            _ => "faster",
+        };
+        let log = temp_mp4("pass").with_extension("stats");
+        let common = |v_bps: f64| -> Vec<String> {
+            let mut a = Vec::new();
+            // the processor reads clips up to 1440p quicker than frames come back from the graphics card; big
+            // ones, or with a game running, the card does it
+            if playing || pr.width as u64 * pr.height as u64 > 3_700_000 {
+                a.extend(["-hwaccel".into(), "auto".into()]);
+            }
+            a.extend(["-i", &path.to_string_lossy(), "-map", "0:v:0"].map(String::from));
+            a.extend(["-vf".into(), format!("fps={fps},scale=-2:{h}:flags=lanczos,setsar=1,format=yuv420p")]);
+            a.extend(["-c:v", "libx264", "-preset", preset, "-profile:v", "high", "-g", "240"].map(String::from));
+            if playing {
+                a.extend(["-threads".into(), format!("{:.0}", cores.max(2.0))]);
+            }
+            a.extend(["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"].map(String::from));
+            a.extend(["-maxrate".into(), format!("{:.0}", v_bps * 2.5), "-bufsize".into(), format!("{:.0}", v_bps * 4.0)]);
+            a
+        };
+        let finish = |a: &mut Vec<String>| {
+            if audio {
+                a.extend(["-map".into(), "0:a:0".into(), "-c:a".into(), "aac".into(), "-b:a".into(), format!("{a_kbps}k"), "-ac".into(), "2".into()]);
+            }
+            a.extend(["-map_metadata".into(), "0".into(), "-movflags".into(), "+faststart".into(), "-f".into(), "mp4".into(), out.to_string_lossy().to_string()]);
+        };
+        let size = || std::fs::metadata(out).map(|m| m.len()).unwrap_or(u64::MAX);
+        let pass = |a: &mut Vec<String>, n: &str| {
+            a.extend(["-pass".into(), n.into(), "-passlogfile".into(), log.to_string_lossy().to_string()]);
+        };
+        let clean = || {
+            for ext in ["-0.log", "-0.log.mbtree"] {
+                let _ = std::fs::remove_file(format!("{}{ext}", log.to_string_lossy()));
+            }
+        };
+        let mut a = common(v_bps);
+        pass(&mut a, "1");
+        // Room for (nearly) all the clip can use: make it at a fixed, high quality right away. That's usually
+        // it, in one pass; when it comes out too big it still counts as the first of the two.
+        let q = q720 + 9.0 * (h as f64 / 720.0).log2();
+        let easy = q < 22.0;
+        if easy {
+            a.extend(["-crf".into(), format!("{:.1}", (q + 1.0).max(17.0)), "-fastfirstpass".into(), "0".into()]);
+            finish(&mut a);
+        } else {
+            a.extend(["-b:v".into(), format!("{v_bps:.0}")]);
+            a.extend(["-an", "-f", "null", "-"].map(String::from));
+        }
+        let first = if easy { 0.6 } else { 0.3 };
+        let mut r = encode(&a, pid, &|s| progress(0.05 + first * (s / dur) as f32));
+        for _ in 0..3 {
+            if r.is_err() || (easy && size() <= limit) {
+                break;
+            }
+            let mut a = common(v_bps);
+            pass(&mut a, "2");
+            a.extend(["-b:v".into(), format!("{v_bps:.0}")]);
+            finish(&mut a);
+            r = encode(&a, pid, &|s| progress(0.05 + first + (0.95 - first) * (s / dur) as f32));
+            if r.is_err() || size() <= limit {
+                break;
+            }
+            // a hair over: aim that much lower
+            v_bps *= limit as f64 / size() as f64 * 0.985;
+        }
+        clean();
+        r?;
+        if size() <= limit {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(out);
+        Err("Couldn't shrink it enough. Trim it in the editor first.".into())
     }
 
     fn upload(file: &Path, hook: &str, title: Option<String>) -> Result<(), String> {

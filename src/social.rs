@@ -611,8 +611,9 @@ fn post(path: &Path, title: &str, game: &str) -> Result<String, String> {
     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
     let mut temp = Vec::new();
     let video = if size > cap || pr.height > 1080 || pr.fps > 61.0 {
-        hud_set(HudPhase::Working { title: "Posting to Social".into(), detail: "Making it streamable".into(), progress: None });
-        let t = crate::share::shrink_to(path, cap)?;
+        let step = |p: f32| hud_set(HudPhase::Working { title: "Posting to Social".into(), detail: "Making it streamable".into(), progress: Some(p) });
+        step(0.0);
+        let t = crate::share::shrink_to(path, cap, &step)?;
         temp.push(t.clone());
         t
     } else {

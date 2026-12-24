@@ -49,7 +49,7 @@ WASAPI: system · mic · per-app (game, Discord…) ─▶ AAC tracks ─┤
 
 ## Source
 
-Written in Rust (`src/main.rs`, `src/native.rs`, `src/snipwin.rs`, `src/social.rs`). UI is [egui](https://github.com/emilk/egui); native capture runs on D3D11/Media Foundation with an FFmpeg sidecar for remuxing and editing.
+Written in Rust, all of it in `src`. UI is [egui](https://github.com/emilk/egui); native capture runs on D3D11/Media Foundation, clips are written by Ferrocap itself, and an FFmpeg sidecar edits and shrinks them.
 
 ### Build
 
